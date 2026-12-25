@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>设置 · GitHub Release Studio</title><link rel="stylesheet" href="studio.css"></head>
+<body class="options-page"><div class="settings-shell">
+  <header class="settings-head"><img src="../icons/icon128.png" alt="" width="64" height="64"><div><p class="eyebrow">RELEASE STUDIO</p><h1>扩展设置</h1><p>在 GitHub 上使用简体中文，并管理 Release 下载。</p></div><span class="version" id="ver">v1.0.0</span></header>
+  <nav class="settings-nav" aria-label="设置分区"><a href="#translationSection">汉化增强</a><a href="#downloadSection">下载队列</a><a href="#routesSection">镜像线路</a><a href="#tokenSection">GitHub 凭据</a></nav>
+  <main class="settings-main">
+    <form id="preferences">
+      <section class="surface settings-card" id="translationSection"><div class="settings-title"><span class="section-icon" aria-hidden="true">译</span><div><h2>汉化增强 <span class="counter">5</span></h2><p>仅作用于 github.com，词典随扩展安装；修改后自动保存。</p></div></div>
+        <label class="setting-row"><span><strong>GitHub 简体中文</strong><small>汉化常用菜单、按钮和界面标签；不翻译 README 与用户内容（中文版自述单独开关）。</small></span><input class="switch" type="checkbox" id="translation" role="switch"></label>
+        <label class="setting-row"><span><strong>中文版自述</strong><small>仓库提供中文 README 时自动显示中文版，可在正文上方切回原文。</small></span><input class="switch" type="checkbox" id="chineseReadme" role="switch"></label>
+        <label class="setting-row"><span><strong>中英对照</strong><small>在译文旁、括号内或悬停时显示对应英文。</small></span><input class="switch" type="checkbox" id="bilingual" role="switch"></label>
+        <div class="inset" id="bilingualPanel" hidden><label for="bilingualStyle">对照方式</label><select id="bilingualStyle"><option value="inline">行内对照</option><option value="brackets">括号对照</option><option value="hover">悬停查看</option></select></div>
+        <label class="setting-row"><span><strong>时间本地化</strong><small>保留本地化相对时间，或改为自定义具体日期时间。</small></span><input class="switch" type="checkbox" id="translateTime" role="switch"></label>
+        <div class="inset time-controls" id="timePanel"><label for="timeFormat">时间格式</label><select id="timeFormat"><option value="default">默认中文格式</option><option value="custom">自定义格式</option></select><div id="patternPanel" hidden><label for="customTimeFormat" class="sr-only">格式模板</label><input id="customTimeFormat" maxlength="64" placeholder="YYYY-MM-DD HH:mm" spellcheck="false"></div></div>
+        <label class="setting-row"><span><strong>显示附件下载次数</strong><small>公开 Release 页与扩展附件列表显示 GitHub 统计，缺数据时不显示。</small></span><input class="switch" type="checkbox" id="downloadCount" role="switch"></label>
+      </section>
+      <section class="surface settings-card" id="downloadSection"><div class="settings-title"><span class="section-icon" aria-hidden="true">↓</span><div><h2>下载队列</h2><p>控制并发、文件归档和网页点击行为；修改后自动保存。</p></div></div>
+        <label class="setting-row"><span><strong>按仓库与系统归档</strong><small id="pathPreview">保存到：仓库名 / Windows / 文件名</small></span><input class="switch" id="subfolder" type="checkbox" role="switch"></label>
+        <label class="setting-row"><span><strong>接管 Release 附件单击</strong><small>普通点击加入扩展队列；修饰键点击与浏览器右键操作不变。</small></span><input class="switch" id="captureLinks" type="checkbox" role="switch"></label>
+        <div class="field-grid"><label for="concurrency">同时下载<input id="concurrency" type="number" min="1" max="6" step="1"></label><label for="maxRetries">中断重试次数上限<input id="maxRetries" type="number" min="1" max="6" step="1"></label></div>
+        <label class="setting-row"><span><strong>公开附件分片下载</strong><small>分片失败或超过大小限制时改用 GitHub 直连。</small></span><input class="switch" id="segEnabled" type="checkbox" role="switch"></label>
+        <div class="field-grid" id="segPanel"><label for="threads">每条线路的并行连接<input id="threads" type="number" min="2" max="6" step="1"></label><label for="segMaxMB">分片文件上限（MB）<select id="segMaxMB"><option>32</option><option>64</option><option>128</option><option>256</option><option>512</option></select></label></div>
+        <label class="setting-row"><span><strong>下载完成通知</strong><small>一批文件实际下载完成后提醒一次。</small></span><input class="switch" id="notify" type="checkbox" role="switch"></label>
+        <div class="settings-actions"><button id="clearHistory" type="button" class="secondary">清除扩展下载记录</button><span id="historyInfo" class="minor" role="status"></span></div>
+      </section>
+      <section class="surface settings-card" id="routesSection"><div class="settings-title"><span class="section-icon" aria-hidden="true">⇄</span><div><h2>镜像线路 <span class="tag">可选</span></h2><p>先测速，再勾选要用的线路加入备用；自动模式在备用池里选延迟最低的线路。</p></div></div>
+        <label class="setting-row"><span><strong>GitHub 国内访问（镜像加速）</strong><small>开启后公开仓库网页和带官方摘要的小文件附件自动使用备用池；关闭即回到 GitHub 直连。</small></span><input class="switch" id="ghBoost" type="checkbox" role="switch"></label>
+        <div class="field-grid route-select-grid">
+          <label for="ghSite">网页镜像策略<select id="ghSite"></select></label>
+          <label for="preferRoute">下载首选线路<select id="preferRoute"></select></label>
+        </div>
+        <div class="inset mirror-note">选「自动」时，在下方勾选加入备用池的线路中实时挑延迟最低且探活通过的镜像；下载优先用实测带宽最高的已授权备用线路，失败自动回退官方直连。</div>
+        <div id="optionsMirrorRoot" class="mirror-panel-root">
+          <div class="mirror-panel-bar">
+            <span id="optionsPoolSummary" class="minor" data-mirror-summary>读取线路中…</span>
+            <div class="mirror-filter-group" role="radiogroup" aria-label="筛选线路">
+              <label><input type="radio" name="mirrorFilter" value="all" checked>全部</label>
+              <label><input type="radio" name="mirrorFilter" value="reachable">仅看可达</label>
+              <label><input type="radio" name="mirrorFilter" value="enabled">仅看备用</label>
+            </div>
+          </div>
+          <div class="mirror-tools-row">
+            <button type="button" class="secondary" data-mirror-act="probe" id="probeSites" disabled>测速</button>
+            <button type="button" class="text-button" data-mirror-act="select-ok">全选可达</button>
+            <button type="button" class="text-button" data-mirror-act="select-none">清空勾选</button>
+            <button type="button" class="text-button danger-link" data-mirror-act="revoke">撤销所选授权</button>
+          </div>
+          <div class="mirror-cand-list options-cand-list" role="group" aria-label="候选镜像测速与备用选择"></div>
+          <details id="siteReport" class="probe-report" data-mirror-report hidden><summary>网页镜像检测报告</summary><div class="probe-list"></div></details>
+          <div class="mirror-actions-row">
+            <button type="button" class="primary" data-mirror-act="primary" hidden>授权并设为备用</button>
+            <button type="button" class="primary" data-mirror-act="apply" hidden>应用备用选择</button>
+            <button type="button" class="secondary" id="refreshPool">更新在线候选列表</button>
+          </div>
+          <div class="mirror-custom-row" data-mirror-custom>
+            <input type="text" spellcheck="false" placeholder="添加自定义 HTTPS 镜像地址，如 https://1.1.1.1:8092/" aria-label="自定义镜像地址">
+            <button type="button" class="secondary">添加并测速</button>
+          </div>
+          <p id="routesInfo" class="minor mirror-status" role="status">未授权线路只能匿名测首包延迟（浏览器安全限制）；勾选授权后会自动补测网页真实可用性和下载带宽。</p>
+        </div>
+        <details class="advanced"><summary>高级：批量管理域名权限与分片自动测速</summary>
+          <label class="setting-row"><span><strong>下载前自动测量未缓存线路</strong><small>小流量读取公开附件前 256 KiB 测速；关闭时仍使用最近未过期的测速结果。</small></span><input class="switch" id="autoProbe" type="checkbox" role="switch"></label>
+          <p class="minor">下方授权列表包含全部候选和已授权的非 GitHub 域名。镜像权限按完整 Origin（含端口）授予；撤销权限会立即中止该镜像的下载分片并回退官方直连。</p>
+          <label class="field-label" id="authLabel">第三方域名</label>
+          <details id="authMenu" class="auth-menu"><summary id="authSummary">选择镜像地址</summary><div class="auth-panel"><div class="auth-tools"><button type="button" id="selectUnauthorized" class="text-button">全选未授权</button><button type="button" id="selectAuthorized" class="text-button">全选已授权</button><button type="button" id="clearAuthSelection" class="text-button">清除选择</button></div><div id="authList" class="auth-list" role="group" aria-labelledby="authLabel"></div><div class="settings-actions auth-actions"><button type="button" id="grant" class="secondary">授权所选</button><button type="button" id="revoke" class="secondary">撤销所选</button><span id="authInfo" class="minor" role="status"></span></div></div></details>
+        </details>
+      </section>
+      <footer class="save-bar"><button class="secondary" type="button" id="reset">恢复默认设置</button><span id="saved" role="status" aria-live="polite"></span><button type="submit" id="save" hidden>保存设置</button></footer>
+    </form>
+    <section class="surface settings-card" id="tokenSection"><div class="settings-title"><span class="section-icon" aria-hidden="true">钥</span><div><h2>GitHub 凭据 <span class="tag">可选</span></h2><p>仅保存到本机，并且只发送给 GitHub 官方 API。</p></div></div>
+      <form id="tokenForm"><label class="field-label" for="token">Personal Access Token</label><div class="input-row"><input id="token" type="password" placeholder="输入 Token，不回显已保存值" maxlength="256" spellcheck="false" autocomplete="off" required><button id="saveToken" class="secondary">保存 Token</button></div></form>
+      <p class="minor">Token 用于弹窗扫描。私有附件下载由 GitHub 网页登录状态决定，不会把 Token 交给下载镜像或网页脚本。</p><div class="settings-actions"><button class="text-button" id="removeToken" type="button">移除 Token</button><span class="minor" id="tokenInfo" role="status">读取中…</span></div>
+    </section>
+  </main>
+  <footer class="about">GitHub Release Studio · 基于 release-downloader 与 github-chinese，独立打包。</footer>
+</div><script src="common.js"></script><script src="mirror-panel.js"></script><script src="options.js"></script></body></html>

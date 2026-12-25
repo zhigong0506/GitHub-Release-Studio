@@ -1,0 +1,16 @@
+GitHub Release Studio 1.0.0
+Third-party notices and modification statements
+
+release-downloader v1.6.2 (69bb1a1)
+https://github.com/ziyuanhuishequ/release-downloader
+Copyright and attribution: the release-downloader authors and contributors.
+Licensed under Apache License, Version 2.0 (licenses/release-downloader.APACHE-2.0.txt).
+Release Studio adapts the Manifest V3 download queue, range downloader and browser integration. It replaces the UI and artwork, removes author promotions and extension-update checks, and limits third-party routes to explicitly authorized and verified public-use cases.
+
+GitHub 汉化插件 / github-chinese v1.9.7 (2189a0e)
+https://github.com/setube/github-chinese
+Copyright (c) 2026 github-chinese contributors.
+Licensed under the MIT License (licenses/github-chinese.MIT.txt).
+Release Studio bundles the translation engine, Simplified Chinese dictionaries, Turbo cache bridge and Release download counts. It narrows the settings interface, uses a separate bridge and counter namespace, omits the payment form and unrelated enhancements, and obtains download counts through its own anonymous GitHub API channel.
+
+This independent build is not affiliated with GitHub or endorsed by either upstream project.

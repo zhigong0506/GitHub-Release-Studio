@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GitHub Release Studio</title><link rel="stylesheet" href="studio.css"></head>
+<body class="popup-page"><main class="popup-shell">
+  <header class="app-head"><img src="../icons/icon48.png" alt="" width="40" height="40"><h1>GitHub Release Studio</h1><button id="btnOptions" type="button" class="secondary compact">设置</button></header>
+  <section class="surface gh-panel" aria-label="GitHub 国内访问">
+    <div class="gh-head"><span class="route-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 12h16M12 4c3 3 4.5 6 4.5 8s-1.5 5-4.5 8M12 4c-3 3-4.5 6-4.5 8s1.5 5 4.5 8"/></svg></span><div><strong>GitHub 国内访问</strong><p id="ghDesc">未开启 · 直连</p></div><label class="switch-wrap" title="开启或关闭镜像加速"><input class="switch" type="checkbox" id="ghBoost" role="switch" aria-label="开启 GitHub 国内访问镜像"></label></div>
+    <div class="gh-controls"><label class="sr-only" for="ghSite">镜像地址</label><select id="ghSite"></select><button class="secondary compact" id="btnProbeSites" type="button">测速</button><button class="secondary compact" id="mirror" type="button" hidden>打开镜像</button></div>
+    <div id="siteReport" class="mirror-picker" hidden>
+      <div class="mirror-picker-bar"><span id="popupPoolSummary" class="minor">先测速，再勾选做备用</span><button type="button" class="text-button" id="btnClosePicker">收起</button></div>
+      <div id="popupMirrorRoot" class="mirror-panel-root" data-compact="1">
+        <div class="mirror-tools-row">
+          <button type="button" class="secondary compact" data-mirror-act="probe">测速</button>
+          <button type="button" class="text-button" data-mirror-act="select-ok">全选可用</button>
+          <button type="button" class="text-button" data-mirror-act="select-none">清空</button>
+        </div>
+        <div class="mirror-cand-list compact-list" role="group" aria-label="镜像候选测速结果"></div>
+        <details class="probe-report mirror-report" data-mirror-report hidden><summary>网页镜像检测报告</summary><div class="probe-list"></div></details>
+        <div class="mirror-actions-row">
+          <button type="button" class="primary compact" data-mirror-act="primary" hidden>授权并设为备用</button>
+          <button type="button" class="primary compact" data-mirror-act="apply" hidden>应用备用选择</button>
+        </div>
+        <p class="mirror-status minor" role="status">未授权线路测可达延迟；勾选授权后补测真实网页与下载速度。</p>
+      </div>
+    </div>
+  </section>
+  <section class="surface mirror-strip" aria-label="附件下载线路"><span class="route-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 13a9 9 0 0 1 14 0M8 16a5 5 0 0 1 8 0M12 19h.01"/></svg></span><div><strong id="routeTitle">GitHub 官方直连</strong><p id="routeDesc">附件下载线路 · 仓库和 Release 数据来自 GitHub</p></div></section>
+  <details id="probeReport" class="probe-report" hidden><summary>测速报告</summary><div id="probeList" class="probe-list"></div></details>
+  <section class="surface asset-section" aria-labelledby="assetsTitle">
+    <form id="scan"><label for="repo" class="field-label">仓库地址</label><div class="input-row"><input id="repo" spellcheck="false" autocomplete="off" maxlength="2048" placeholder="owner/repo 或 GitHub 链接" required><button class="primary compact" id="btnScan">扫描</button></div></form>
+    <div class="source-actions" aria-label="GitHub 源站操作"><button class="secondary compact" id="btnSource" type="button" disabled>返回源站</button><button class="secondary compact" id="btnCopy" type="button" disabled>复制原GitHub地址</button></div>
+    <div id="releaseBar" class="release-bar" hidden><label for="rel">版本</label><select id="rel"></select><button class="secondary square" id="rescan" type="button" aria-label="刷新版本">↻</button></div>
+    <div class="section-title"><h2 id="assetsTitle">附件 <span class="counter" id="assetCount">0</span></h2><button id="btnAll" class="text-button" type="button" disabled>全选当前</button></div>
+    <div class="filters" id="filters" aria-label="系统筛选"><button class="chip" type="button" data-filter="all" aria-pressed="true">全部</button><button class="chip" type="button" data-filter="win" aria-pressed="false">Windows</button><button class="chip" type="button" data-filter="mac" aria-pressed="false">macOS</button><button class="chip" type="button" data-filter="linux" aria-pressed="false">Linux</button><button class="chip" type="button" data-filter="android" aria-pressed="false">安卓</button><button class="chip" type="button" id="onlyNew" aria-pressed="false">未下载</button></div>
+    <div id="assets" class="asset-list"><div class="empty"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="M7 11h22v17H7zM12 11V7h12v4m-6 4v8m-4-4 4 4 4-4"/></svg><strong>选择要下载的 Release 附件</strong><span>粘贴仓库地址后，点击「扫描」。</span></div></div>
+  </section>
+  <section class="surface queue-section" aria-labelledby="queueTitle"><div class="section-title"><h2 id="queueTitle">下载队列 <span class="counter" id="queueCount">0</span></h2><span class="minor" id="queueText">空闲</span></div><div id="queueRows" class="queue-list"></div></section>
+  <footer class="action-panel"><div class="statusline"><span id="status" role="status" aria-live="polite"></span><button id="btnProbe" type="button" class="text-button">测速</button></div><button class="primary full" id="btnGo" type="button" disabled>选择文件后下载</button><div class="footline"><span id="selected">未选择附件</span><span id="downloaded">已下载 0</span></div></footer>
+</main><script src="common.js"></script><script src="ui.js"></script><script src="mirror-panel.js"></script><script src="popup.js"></script></body></html>
