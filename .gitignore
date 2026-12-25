@@ -2,7 +2,7 @@ node_modules/
 dist/
 .qa-tmp/
 qa-evidence/
-extension/src/translation.js
-extension/src/translation-turbo.js
+extension/src/*.js
+*.tsbuildinfo
 __pycache__/
 *.pyc

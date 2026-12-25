@@ -13,7 +13,7 @@
 /* 后缀 → MIME：拼好的 blob 必须带上真实类型。
  * 带上以后即使文件名被别的扩展抢走（参见 worker.js 的 onDeterminingFilename 监听器），
  * 浏览器至少能按类型补出 .zip / .exe 后缀，文件还是能双击打开。 */
-var MIME_BY_EXT = {
+var MIME_BY_EXT: Record<string, string> = {
   zip: 'application/zip', '7z': 'application/x-7z-compressed', rar: 'application/vnd.rar',
   gz: 'application/gzip', tgz: 'application/gzip', xz: 'application/x-xz',
   bz2: 'application/x-bzip2', tar: 'application/x-tar', zst: 'application/zstd',
@@ -30,7 +30,7 @@ var MIME_BY_EXT = {
   mp4: 'video/mp4', webm: 'video/webm', mkv: 'video/x-matroska',
   mp3: 'audio/mpeg', wav: 'audio/wav', flac: 'audio/flac', m4a: 'audio/mp4'
 };
-function mimeOf(name) {
+function mimeOf(name: unknown): string {
   var m = String(name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
   return (m && MIME_BY_EXT[m[1]]) || 'application/octet-stream';
 }
@@ -38,16 +38,34 @@ function mimeOf(name) {
 (function () {
   'use strict';
 
-  var jobs = new Map(), completed = new Map();
+  interface OffPart {
+    i: number; start: number; end: number; need: number; got: number; chunks: Uint8Array[];
+    curLane: OffLane | null; lane: number; wantLane: number; avoidLane: number; moves: number; fails: number;
+    ctrl: AbortController | null; startedAt: number; lastByteAt: number; lastT: number; lastGot: number;
+    bps: number; bornAt: number; doneAt?: number; doneBps?: number;
+  }
+  interface OffLane {
+    i: number; url: string; name: string; prefix: string; hint: number;
+    active: number; max: number; fails: number; deadUntil: number; bps: number; movesOut: number;
+  }
+  interface OffJob {
+    id: string; name: string; assetUrl: string; total: number; preferred: number; digest: string; perLane: number;
+    lanes: OffLane[]; received: number; speed: number; lastT: number; lastB: number; aborted: boolean;
+    aborts: Array<() => void>; parts: OffPart[]; tick: number; paused: boolean; waiters: Array<() => void>;
+    startedAt: number; starveAt: number; slowTicks?: number;
+  }
+  interface OffDone { type: 'seg-done'; id: string; url: string; total: number; }
+
+  var jobs = new Map<string, OffJob>(), completed = new Map<string, OffDone>();
   var MAX_BYTES = 512 * 1024 * 1024, MAX_MIRROR_BYTES = 128 * 1024 * 1024;
 
-  function checkedLanes(msg) {
+  function checkedLanes(msg: OffMessage): OffLaneInput[] {
     var asset = cleanAssetUrl(msg.assetUrl);
     if (!asset || !Number.isSafeInteger(msg.size) || msg.size < 1 || msg.size > MAX_BYTES) return [];
     var hash = typeof msg.digest === 'string' && /^[a-f0-9]{64}$/.test(msg.digest);
     if (!Array.isArray(msg.urls) || msg.urls.length > 5) return [];
-    var seen = new Set();
-    return msg.urls.flatMap(function (r) {
+    var seen = new Set<string>();
+    return (msg.urls as any[]).flatMap(function (r: any): OffLaneInput[] {
       if (!r || seen.has(r.url) || (r.prefix === '' ? r.url !== asset :
           !hash || msg.size > MAX_MIRROR_BYTES || !validRoutePrefix(r.prefix) || r.url !== r.prefix + asset)) return [];
       seen.add(r.url);
@@ -56,12 +74,12 @@ function mimeOf(name) {
     });
   }
 
-  async function digestBlob(blob) {
+  async function digestBlob(blob: Blob): Promise<string> {
     var hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
     return Array.from(new Uint8Array(hash), function (n) { return n.toString(16).padStart(2, '0'); }).join('');
   }
 
-  function clearBlob(url) {
+  function clearBlob(url: unknown): void {
     if (typeof url !== 'string' || !url.startsWith('blob:' + chrome.runtime.getURL(''))) return;
     for (var [id, info] of completed) if (info.url === url) completed.delete(id);
     URL.revokeObjectURL(url);
@@ -81,20 +99,20 @@ function mimeOf(name) {
   var STARVE_MS = 25000;          // 全线无空位且无进展，这么久就认输交给后台
 
 
-  function post(payload) {
+  function post(payload: Record<string, any>): void {
     chrome.runtime.sendMessage({ target: 'bg', ...payload }).catch(function () {});
   }
 
-  function sleep(ms) {
+  function sleep(ms: number): Promise<void> {
     return new Promise(function (r) { setTimeout(r, ms); });
   }
 
-  function isHtml(res) {
+  function isHtml(res: Response): boolean {
     var ct = (res.headers.get('content-type') || '').toLowerCase();
     return ct.indexOf('text/html') >= 0;
   }
 
-  function newLane(o, i, conc) {
+  function newLane(o: OffLaneInput, i: number, conc: number): OffLane {
     return {
       i: i, url: o.url, name: o.name, prefix: o.prefix, hint: o.hint || 0,
       active: 0, max: conc, fails: 0, deadUntil: 0, bps: 0, movesOut: 0
@@ -103,7 +121,7 @@ function mimeOf(name) {
 
   /* 片数：每片约 1MB 起步，但不超过「线路数 × 每线并发」，多出来的片只会排队。
    * 片多一点对尾巴更友好：最后剩几 MB 时不会被一片 30MB 的大块拖住。 */
-  function partCount(total, lanes, conc) {
+  function partCount(total: number, lanes: number, conc: number): number {
     var cap = Math.min(PART_MAX, Math.max(4, lanes * conc));
     var want = Math.ceil(total / (1024 * 1024));
     var n = Math.max(1, Math.min(cap, want));
@@ -111,9 +129,9 @@ function mimeOf(name) {
     return n;
   }
 
-  function makeParts(total, n) {
+  function makeParts(total: number, n: number): OffPart[] {
     var step = Math.floor(total / n);
-    var parts = [];
+    var parts: OffPart[] = [];
     for (var i = 0; i < n; i++) {
       var start = i * step;
       var end = i === n - 1 ? total - 1 : start + step - 1;
@@ -130,13 +148,13 @@ function mimeOf(name) {
 
   /* ---------------- 线路池调度 ---------------- */
 
-  function laneAlive(lane) {
+  function laneAlive(lane: OffLane | null | undefined): boolean {
     return !!lane && lane.deadUntil <= Date.now();
   }
 
   /* 指定线路优先；它满槽时在同一线路上排队，不把初始分片偷偷分给未选线路。
    * 只有指定线路失效时才由调度器选择其他线路。 */
-  function pickLane(job, part) {
+  function pickLane(job: OffJob, part: OffPart): OffLane | null {
     var lanes = job.lanes;
     if (part.wantLane >= 0) {
       var w = lanes[part.wantLane];
@@ -148,7 +166,7 @@ function mimeOf(name) {
     }
     var cur = part.curLane;
     if (cur && laneAlive(cur) && cur.active < cur.max) return cur;
-    var best = null;
+    var best: OffLane | null = null;
     for (var i = 0; i < lanes.length; i++) {
       var l = lanes[i];
       if (!laneAlive(l) || l.active >= l.max) continue;
@@ -170,7 +188,7 @@ function mimeOf(name) {
 
   /* 把一片的剩余区间挪到别的线路。abort 之后 fetchPart 会按新线路从断点续，
    * 之前 push 进 chunks 的字节原样保留。 */
-  function movePart(job, part, laneIdx) {
+  function movePart(job: OffJob, part: OffPart, laneIdx: number): boolean {
     if (!part.ctrl || part.got >= part.need) return false;
     if ((part.moves || 0) >= MOVE_MAX) return false;
     part.moves++;
@@ -188,8 +206,8 @@ function mimeOf(name) {
     return true;
   }
 
-  function slowestPartOn(job, lane, exclude) {
-    var v = null;
+  function slowestPartOn(job: OffJob, lane: OffLane, exclude: OffPart | null): OffPart | null {
+    var v: OffPart | null = null;
     for (var i = 0; i < job.parts.length; i++) {
       var p = job.parts[i];
       if (p === exclude) continue;
@@ -203,14 +221,14 @@ function mimeOf(name) {
    * 这条线上没有在飞的分片时，退回「最近在这里下完的分片速度」。
    * 少了后半段会出大问题：快的片 0.5 秒就下完了，之后全线只剩慢片在爬，
    * 没有参照就会把最慢的那条当成基准，于是永远不触发换线（实测卡到 28 秒）。 */
-  function laneScore(job, lane) {
+  function laneScore(job: OffJob, lane: OffLane): number {
     if (lane.active > 0 && (lane.bps || 0) > 0) return lane.bps;
     var best = 0;
     for (var i = 0; i < job.parts.length; i++) {
       var p = job.parts[i];
       if (p.lane !== lane.i || !p.doneAt) continue;
       if (Date.now() - p.doneAt > 20000) continue;
-      if ((p.doneBps || 0) > best) best = p.doneBps;
+      if ((p.doneBps || 0) > best) best = p.doneBps || 0;
     }
     return best;
   }
@@ -219,10 +237,10 @@ function mimeOf(name) {
    *   A. 单片掉队（比最快的参照慢一大截，且绝对值也不快）→ 单片迁到最快线路；
    *   B. 整条线路掉队（吞吐只有最快线路的 30%）→ 抽走它的一片交给最快线路。
    * 两道闸门都要求「已经跑够 MOVE_AFTER_MS」，避免刚连上还没热就误判。 */
-  function rebalance(job) {
+  function rebalance(job: OffJob): void {
     if (job.preferred >= 0) return;
     var now = Date.now();
-    var lanes = [];
+    var lanes: OffLane[] = [];
     for (var i = 0; i < job.lanes.length; i++) if (laneAlive(job.lanes[i])) lanes.push(job.lanes[i]);
     if (lanes.length < 2) return;
 
@@ -266,7 +284,7 @@ function mimeOf(name) {
     }
   }
 
-  function startTick(job) {
+  function startTick(job: OffJob): void {
     stopTick(job);
     job.tick = setInterval(function () {
       if (job.aborted || job.paused || !job.parts) return;
@@ -305,7 +323,7 @@ function mimeOf(name) {
     }, TICK_MS);
   }
 
-  function stopTick(job) {
+  function stopTick(job: OffJob | null | undefined): void {
     if (job && job.tick) {
       clearInterval(job.tick);
       job.tick = 0;
@@ -327,7 +345,7 @@ function mimeOf(name) {
     });
   }, 2000);
 
-  function reportSpeed(job) {
+  function reportSpeed(job: OffJob): void {
     var now = Date.now();
     if (!job.lastT) { job.lastT = now; job.lastB = job.received; return; }
     var dt = (now - job.lastT) / 1000;
@@ -337,8 +355,8 @@ function mimeOf(name) {
     job.lastB = job.received;
   }
 
-  function laneInfo(job) {
-    var out = [];
+  function laneInfo(job: OffJob): TaskLane[] {
+    var out: TaskLane[] = [];
     for (var i = 0; i < job.lanes.length; i++) {
       var l = job.lanes[i];
       out.push({
@@ -352,7 +370,7 @@ function mimeOf(name) {
     return out;
   }
 
-  function flush(job) {
+  function flush(job: OffJob): void {
     reportSpeed(job);
     post({
       type: 'seg-progress',
@@ -367,12 +385,12 @@ function mimeOf(name) {
 
   /* 用户点了暂停：所有在飞的连接已经被 abort，这里原地挂着等继续，
    * 已经下好的 chunks 一个字节都不丢（暂停 ≠ 重来）。 */
-  function waitResume(job) {
+  function waitResume(job: OffJob): Promise<void> {
     if (!job.paused) return Promise.resolve();
     return new Promise(function (resolve) { job.waiters.push(resolve); });
   }
 
-  async function fetchPart(job, part) {
+  async function fetchPart(job: OffJob, part: OffPart): Promise<void> {
     var need = part.need;
     while (part.got < need) {
       if (job.aborted) return;
@@ -412,7 +430,7 @@ function mimeOf(name) {
       try {
         await fetchRange(job, part, part.start + part.got, part.end, once, lane);
         lane.fails = 0;
-      } catch (e) {
+      } catch (e: any) {
         if (job.aborted) return;
         if (!e || e.name !== 'AbortError') {
           // 这条线路真的出错了（网页/404/连接重置）：记一笔，换下一条接着要
@@ -441,8 +459,8 @@ function mimeOf(name) {
   }
 
   /* 拉一段连续区间 */
-  async function fetchRange(job, part, start, end, ctrl, lane) {
-    var timer, timedOut = false, reader, remaining = end - start + 1, lastFlush = 0;
+  async function fetchRange(job: OffJob, part: OffPart, start: number, end: number, ctrl: AbortController, lane: OffLane): Promise<void> {
+    var timer: number | undefined, timedOut = false, reader: ReadableStreamDefaultReader<Uint8Array> | undefined, remaining = end - start + 1, lastFlush = 0;
     var checkpoint = part.chunks.length, previous = part.got;
     function discardAttempt() {
       job.received -= part.got - previous;
@@ -477,7 +495,7 @@ function mimeOf(name) {
         if (part.lastByteAt - lastFlush > 400) { lastFlush = part.lastByteAt; flush(job); }
       }
       if (remaining) { discardAttempt(); throw new Error('分片提前结束'); }
-    } catch (e) {
+    } catch (e: any) {
       if (remaining === 0 && part.got > previous) discardAttempt();
       if (timedOut) throw new Error('分片连接等待超时');
       throw e;
@@ -490,7 +508,7 @@ function mimeOf(name) {
   /* 初始分配：有测速结果时按实测速度加权分配，最快线路拿最多分片；
    * 测速为 0 的线路（例如无代理时直连超时）不再强行分一片，只留作故障兜底。
    * 没有任何测速结果时才退化成轮询，把分片打散。 */
-  function assignInitial(job) {
+  function assignInitial(job: OffJob): void {
     if (job.preferred >= 0) {
       var chosen = job.lanes[job.preferred];
       for (var p = 0; p < job.parts.length; p++) job.parts[p].wantLane = chosen.i;
@@ -499,7 +517,7 @@ function mimeOf(name) {
     assignPartLanes(job.parts, job.lanes);
   }
 
-  async function run(job) {
+  async function run(job: OffJob): Promise<void> {
     try {
       var total = job.total;
       var n = partCount(total, job.lanes.length, job.perLane);
@@ -510,24 +528,24 @@ function mimeOf(name) {
       await Promise.all(job.parts.map(function (p) { return fetchPart(job, p); }));
       stopTick(job);
       if (job.aborted) return;
-      var all = new Blob(job.parts.flatMap(function (p) { return p.chunks; }), { type: mimeOf(job.name) });
+      var all = new Blob(job.parts.flatMap(function (p) { return p.chunks; }) as BlobPart[], { type: mimeOf(job.name) });
       job.parts = [];
       if (all.size !== total) throw new Error('附件拼装大小不符');
       if (job.digest && await digestBlob(all) !== job.digest) throw new Error('附件校验失败，已弃用该分片结果');
       while (job.paused && !job.aborted) await waitResume(job);
       if (job.aborted) return;
-      var result = { type: 'seg-done', id: job.id, url: URL.createObjectURL(all), total: total };
+      var result: OffDone = { type: 'seg-done', id: job.id, url: URL.createObjectURL(all), total: total };
       completed.set(job.id, result);
       jobs.delete(job.id);
       post(result);
-    } catch (e) {
+    } catch (e: any) {
       if (job.aborted) return;
       stopJob(job);
       post({ type: 'seg-error', id: job.id, message: (e && e.message) || '分片失败' });
     }
   }
 
-  function startJob(msg) {
+  function startJob(msg: OffMessage): boolean {
     if (typeof msg.id !== 'string' || !/^[a-f0-9-]{36}$/.test(msg.id)) return false;
     if (jobs.has(msg.id) || completed.has(msg.id)) return true;
     var lanes = checkedLanes(msg);
@@ -536,32 +554,32 @@ function mimeOf(name) {
     for (var j of jobs.values()) used += j.total;
     for (var b of completed.values()) used += b.total;
     if (used + msg.size > MAX_BYTES) return false;
-    var perLane = Math.max(2, Math.min(LANE_MAX_CONC, Number.isSafeInteger(msg.threads) ? msg.threads : LANE_CONC));
-    var preferred = Number.isSafeInteger(msg.preferred) ? msg.preferred : -1;
-    var job = { id: msg.id, name: parseAssetUrl(msg.assetUrl).asset, assetUrl: msg.assetUrl, total: msg.size,
+    var perLane = Math.max(2, Math.min(LANE_MAX_CONC, Number.isSafeInteger(msg.threads) ? msg.threads! : LANE_CONC));
+    var preferred = Number.isSafeInteger(msg.preferred) ? msg.preferred! : -1;
+    var job: OffJob = { id: msg.id, name: parseAssetUrl(msg.assetUrl)!.asset, assetUrl: msg.assetUrl, total: msg.size,
       preferred: preferred >= 0 && preferred < lanes.length ? preferred : -1,
       digest: msg.size <= MAX_MIRROR_BYTES && /^[a-f0-9]{64}$/.test(msg.digest) ? msg.digest : '', perLane: perLane,
       lanes: lanes.map(function (o, i) { return newLane(o, i, perLane); }), received: 0, speed: 0,
-      lastT: 0, lastB: 0, aborted: false, aborts: [], parts: null, tick: 0,
+      lastT: 0, lastB: 0, aborted: false, aborts: [], parts: [], tick: 0,
       paused: false, waiters: [], startedAt: 0, starveAt: 0 };
     jobs.set(msg.id, job);
     void run(job);
     return true;
   }
-  function wakeJob(job) {
+  function wakeJob(job: OffJob): void {
     var waiters = job.waiters;
     job.waiters = [];
     waiters.forEach(function (resolve) { resolve(); });
   }
-  function stopJob(job) {
+  function stopJob(job: OffJob): void {
     job.aborted = true;
     stopTick(job);
     job.aborts.slice().forEach(function (abort) { abort(); });
     wakeJob(job);
     jobs.delete(job.id);
   }
-  function handleMsg(msg) {
-    var job = jobs.get(msg.id);
+  function handleMsg(msg: OffMessage): any {
+    var job = jobs.get(msg.id || '');
     switch (msg.type) {
       case 'seg-start': return { ok: startJob(msg) };
       case 'seg-status':
@@ -582,14 +600,14 @@ function mimeOf(name) {
         return { ok: true };
       case 'seg-abort':
         if (job) stopJob(job);
-        if (completed.has(msg.id)) clearBlob(completed.get(msg.id).url);
+        if (msg.id && completed.has(msg.id)) clearBlob(completed.get(msg.id)!.url);
         return { ok: true };
       case 'seg-revoke': clearBlob(msg.url); return { ok: true };
       default: return { ok: false };
     }
   }
 
-  chrome.runtime.onMessage.addListener(function (msg, sender, respond) {
+  chrome.runtime.onMessage.addListener(function (msg: OffMessage, sender: chrome.runtime.MessageSender, respond: (response?: any) => void) {
     if (msg?.target !== 'offscreen' || sender.id !== chrome.runtime.id || sender.tab ||
         sender.url !== chrome.runtime.getURL('src/worker.js')) return false;
     respond(handleMsg(msg));

@@ -46,7 +46,7 @@ GitHub Release Studio 1.0.0 是一款 Chromium Manifest V3 扩展，可在 `gith
 
 ## 构建与验证
 
-使用 Node.js 22 或更新版本和 Python 3。在工程目录执行 `npm ci`、`npm run build`、`npm test`；`npm run package` 会重新构建、测试，并生成未打包目录与 ZIP。打包脚本检查清单引用、ZIP 完整性及 ZIP 与未打包目录的逐文件一致性。`npm test` 使用自动化测试夹具；`tests/ego-ui.mjs` 是独立模拟页面冒烟脚本，两者均不能替代安装后的端到端验收。
+使用 Node.js 22 或更新版本和 Python 3。扩展源码为 `extension/src/*.ts` 与共享类型声明 `extension/src/types.d.ts`，在 `tsconfig.json` 的严格模式下由 `tsc` 生成同目录 classic-script `.js`（构建产物不纳入版本控制），`build.mjs` 再打包翻译脚本；页面与 manifest 仍加载编译后的 `.js`。在工程目录执行 `npm ci`、`npm run typecheck`、`npm run build`、`npm test`；`npm run package` 会重新构建、测试，并生成未打包目录与 ZIP。打包脚本检查清单引用、ZIP 完整性及 ZIP 与未打包目录的逐文件一致性。`npm test` 使用自动化测试夹具；`tests/ego-ui.mjs` 是独立模拟页面冒烟脚本，两者均不能替代安装后的端到端验收。
 
 ## 开源许可
 

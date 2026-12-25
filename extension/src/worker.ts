@@ -1,35 +1,40 @@
 /* Queue, browser downloads and message routing, adapted from release-downloader (Apache-2.0). */
 importScripts('common.js', 'github-api.js');
 
-var tasks = [], active = new Map(), segments = new Map(), fileNames = new Map(), log = {};
-var logVersion = 0, completed = 0, polling, creating, pumping, restoring = true;
+interface WorkerProbeState { entries: Record<string, ProbeEntry>; site: SiteProbeEntry | null; stats: Record<string, MirrorStatRecord>; }
+interface WorkerProbeData { routeCache?: { entries?: Record<string, ProbeEntry> }; siteProbe?: SiteProbeEntry | null; mirrorStats?: Record<string, MirrorStatRecord>; }
+
+var tasks: Task[] = [], active = new Map<number, Task>(), segments = new Map<string, Task>(), fileNames = new Map<string, string>(), log: Record<string, { url: string; ts: number }> = {};
+var logVersion = 0, completed = 0, polling: number | null = null, creating: Promise<void> | null = null, pumping = false, restoring = true;
 var OFF = chrome.runtime.getURL('src/off.html'), ROOT = chrome.runtime.getURL('');
 var MB = 1048576, MIRROR_CAP = 128 * MB, SEG_CAP = 512 * MB;
-var DIRECT = { name: 'GitHub 直连', prefix: '' };
-var LIVE = new Set(['queued', 'probing', 'downloading', 'paused']);
-var PAGE = new Set(['page-settings', 'enqueue', 'state', 'history', 'release-counts', 'pause-task', 'resume-task', 'cancel-task', 'open-options', 'ping']);
-var SEG = new Set(['seg-progress', 'seg-done', 'seg-error']);
-var MIRROR = new Set(['mirror-enqueue', 'mirror-switch']);
+var DIRECT: RouteChoice = { name: 'GitHub 直连', prefix: '' };
+var LIVE = new Set<TaskStatus>(['queued', 'probing', 'downloading', 'paused']);
+var PAGE = new Set<string>(['page-settings', 'enqueue', 'state', 'history', 'release-counts', 'pause-task', 'resume-task', 'cancel-task', 'open-options', 'ping']);
+var SEG = new Set<string>(['seg-progress', 'seg-done', 'seg-error']);
+var MIRROR = new Set<string>(['mirror-enqueue', 'mirror-switch']);
 var PROBE_BYTES = 262144, PROBE_TIMEOUT = 6000;
 var PROBE_TTL_OK = 5 * 60 * 1000, PROBE_TTL_FAIL = 90 * 1000;
 var SITE_PROBE_TTL = 10 * 60 * 1000, MIRROR_SCRIPT_ID = 'grs-mirror', PROBE_ALARM = 'grs-probe-expiry';
 var SITE_PROBE_FAIL_TTL = 2 * 60 * 1000, PRE_PROBE_TTL = 5 * 60 * 1000;
-function webStatFresh(entry) {
-  return !!entry && Number.isFinite(entry.ts) && entry.ts + (entry.ok ? SITE_PROBE_TTL : SITE_PROBE_FAIL_TTL) > Date.now();
+function webStatFresh(entry: MirrorWebStat | null | undefined): boolean {
+  var ts = entry?.ts;
+  return !!entry && typeof ts === 'number' && Number.isFinite(ts) && ts + (entry.ok ? SITE_PROBE_TTL : SITE_PROBE_FAIL_TTL) > Date.now();
 }
-function preStatFresh(entry) {
-  return !!entry && Number.isFinite(entry.ts) && entry.ts + PRE_PROBE_TTL > Date.now();
+function preStatFresh(entry: MirrorPreStat | null | undefined): boolean {
+  var ts = entry?.ts;
+  return !!entry && typeof ts === 'number' && Number.isFinite(ts) && ts + PRE_PROBE_TTL > Date.now();
 }
-function dlStatFresh(entry) {
+function dlStatFresh(entry: MirrorDlStat | null | undefined): boolean {
   return !!entry && Number.isFinite(entry.ts) && entry.ts + (entry.ok ? PROBE_TTL_OK : PROBE_TTL_FAIL) > Date.now();
 }
-function mirrorStatStorage(update) {
+function mirrorStatStorage(update?: ((stats: Record<string, MirrorStatRecord>) => void) | null): Promise<Record<string, MirrorStatRecord>> {
   return probeStorage(function (state) {
     if (update) update(state.stats);
     return state;
   }, true).then(function (s) { return s.stats; });
 }
-async function candidatePool() {
+async function candidatePool(): Promise<MirrorRow[]> {
   var s = await getSettings(), granted = await grantedMirrorOrigins();
   var all = allMirrorCandidates(s, granted), set = poolOriginSet(s);
   var flags = await Promise.all(all.map(function (x) { return hasOrigin(x.origin); }));
@@ -42,18 +47,21 @@ var LOOKS_GITHUB = /data-color-mode\s*=|octolytics|<title>[^<]*GitHub/i;
 var ASSET_PATH = /\/releases\/download\//i;
 var mirrorRevision = 0;
 
-function dl(method, arg) {
+function dl(method: 'download', arg: chrome.downloads.DownloadOptions): Promise<number>;
+function dl(method: 'search', arg: chrome.downloads.DownloadQuery): Promise<chrome.downloads.DownloadItem[]>;
+function dl(method: 'cancel' | 'pause' | 'resume', id: number): Promise<void>;
+function dl(method: string, arg: any): Promise<any> {
   return new Promise(function (resolve, reject) {
-    chrome.downloads[method](arg, function (result) {
+    (chrome.downloads as any)[method](arg, function (result: any) {
       var error = chrome.runtime.lastError;
       if (error) reject(new Error(error.message)); else resolve(result);
     });
   });
 }
-function viewerOf(sender) {
+function viewerOf(sender: chrome.runtime.MessageSender): Viewer | null {
   if (sender?.id !== chrome.runtime.id) return null;
-  var u;
-  try { u = new URL(sender.url); } catch (e) { return null; }
+  var u: URL;
+  try { u = new URL(sender.url as string); } catch (e) { return null; }
   var href = u.href.split(/[?#]/, 1)[0];
   if (href === ROOT + 'src/popup.html' || href === ROOT + 'src/options.html') return { role: 'ui' };
   if (href === OFF && !sender.tab) return { role: 'off' };
@@ -65,36 +73,36 @@ function viewerOf(sender) {
   var page = releasePage(u.href);
   return { role: 'page', repo: page?.repo, releases: !!page };
 }
-function own(url, v) { return v.role === 'ui' || (v.releases && sameRepo(v.repo, assetRepo(url))); }
+function own(url: string, v: Viewer): boolean { return v.role === 'ui' || (!!v.releases && sameRepo(v.repo, assetRepo(url))); }
 var keyOf = assetKey;
-function pending(list) { return list.filter(function (t) { return LIVE.has(t.status) && t.status !== 'paused'; }).length; }
-function running() { return tasks.filter(function (t) { return t.status === 'probing' || t.status === 'downloading' || t.opening; }).length; }
-function badge() {
+function pending(list: Task[]): number { return list.filter(function (t) { return LIVE.has(t.status) && t.status !== 'paused'; }).length; }
+function running(): number { return tasks.filter(function (t) { return t.status === 'probing' || t.status === 'downloading' || !!t.opening; }).length; }
+function badge(): void {
   var n = pending(tasks);
   chrome.action.setBadgeText({ text: n ? String(n) : '' }).catch(function () {});
   if (n) chrome.action.setBadgeBackgroundColor({ color: '#207FC7' }).catch(function () {});
   if (active.size && !polling) polling = setInterval(syncProgress, 1200);
   if (!active.size && polling) { clearInterval(polling); polling = null; }
 }
-function persist() {
+function persist(): Promise<void> {
   badge();
   var live = tasks.filter(function (t) { return LIVE.has(t.status); });
   var old = tasks.filter(function (t) { return !LIVE.has(t.status); }).slice(-50);
   if (tasks.length > 200) tasks = old.concat(live);
   return chrome.storage.session.set({ tasks: old.concat(live).map(function ({ opening, controlling, sample, ...t }) { return t; }) }).catch(function () {});
 }
-function taskView(t) {
+function taskView(t: Task): TaskView {
   return { id: t.id, name: t.name, url: t.url, status: t.status, route: t.route, size: t.size, total: t.total,
     received: t.received, speed: t.speed || 0, error: t.error, segmented: !!t.segmented, lanes: t.lanes };
 }
-function saveHistory(t) {
+function saveHistory(t: Task): void {
   var k = keyOf(t.url);
   delete log[k]; log[k] = { url: t.url, ts: Date.now() }; logVersion++;
   var keys = Object.keys(log);
   for (var x of keys.slice(0, Math.max(0, keys.length - 400))) delete log[x];
   chrome.storage.local.set({ studioHistory: log }).catch(function () {});
 }
-function finish(t, status, error) {
+function finish(t: Task, status: TaskStatus, error?: string): void {
   if (!LIVE.has(t.status)) return;
   if (t.dlId != null) active.delete(t.dlId);
   fileNames.delete(t.url); if (t.blob) fileNames.delete(t.blob);
@@ -111,7 +119,7 @@ function finish(t, status, error) {
     }).catch(function () {});
   }
 }
-async function enqueue(items, viewer) {
+async function enqueue(items: unknown, viewer: Viewer): Promise<EnqueueReply> {
   if (!Array.isArray(items) || items.length > 100) throw new Error('一次最多加入 100 个附件');
   var s = await getSettings(), added = 0, invalid = 0, duplicate = 0, full = 0;
   var keys = new Set(tasks.filter(function (t) { return LIVE.has(t.status); }).map(function (t) { return keyOf(t.url); }));
@@ -130,7 +138,7 @@ async function enqueue(items, viewer) {
   await persist(); pump();
   return { added: added, invalid: invalid, duplicate: duplicate, full: full };
 }
-function pump() {
+function pump(): void {
   if (pumping || restoring) return;
   pumping = true;
   getSettings().then(function (s) {
@@ -143,26 +151,26 @@ function pump() {
 }
 
 /* An anonymous response from the official API is the only evidence accepted for mirror routing. */
-function poolAllows(s, origin) {
+function poolAllows(s: Settings, origin: string): boolean {
   var set = poolOriginSet(s);
   return !set || set.has(origin);
 }
-async function allowedRoutes(s, asset) {
+async function allowedRoutes(s: Settings, asset?: ReleaseAsset | null): Promise<RouteChoice[]> {
   if (!mirrorEnabled(s) || !s.segEnabled || !asset?.digest || !(asset.size > 0 && asset.size <= Math.min(MIRROR_CAP, s.segMaxMB * MB))) return [DIRECT];
   var pool = poolOriginSet(s);
   var origins = pool || new Set(allRoutes(s).map(function (r) { return siteBase(r.prefix); }));
   var list = Array.from(origins).filter(Boolean).map(function (origin) { return { name: new URL(origin).host, prefix: origin + '/' }; });
-  var routes = await Promise.all(list.map(async function (r) {
+  var routes = await Promise.all(list.map(async function (r): Promise<RouteChoice | null> {
     return await hasOrigin(r.prefix) ? r : null;
   }));
-  return [DIRECT].concat(routes.filter(Boolean));
+  return [DIRECT].concat(routes.filter(function (r): r is RouteChoice { return r !== null; }));
 }
 /* Tail-window speed: mirrors often burst the first packet and then throttle.
  * An average over the whole probe would hide the throttle and pick the wrong route. */
-async function probeOne(r, url, size) {
+async function probeOne(r: RouteChoice, url: string, size: number): Promise<ProbeRow> {
   var limit = Math.min(size, PROBE_BYTES);
   var c = new AbortController(), timer = setTimeout(function () { c.abort(); }, PROBE_TIMEOUT);
-  var t0 = performance.now(), bytes = 0, samples = [], reader, valid = false, err = '', code = 0, ttfb = 0;
+  var t0 = performance.now(), bytes = 0, samples: Array<{ t: number; b: number }> = [], reader: ReadableStreamDefaultReader<Uint8Array> | undefined, valid = false, err = '', code = 0, ttfb = 0;
   function measure() {
     return probeSpeed(bytes, limit, samples, t0, performance.now());
   }
@@ -189,7 +197,7 @@ async function probeOne(r, url, size) {
       }
       if (bytes < limit) err = 'truncated';
     }
-  } catch (e) { err = e?.name === 'AbortError' ? 'timeout' : 'dead'; }
+  } catch (e: any) { err = e?.name === 'AbortError' ? 'timeout' : 'dead'; }
   finally { clearTimeout(timer); if (reader) { try { await reader.cancel(); } catch (e) {} } }
   var complete = bytes === limit;
   var tailBps = measure();
@@ -198,42 +206,43 @@ async function probeOne(r, url, size) {
   return { name: r.name, prefix: r.prefix, ok: ok, bps: ok ? tailBps : 0, bytes: bytes, partial: partial,
     ms: ttfb, elapsed: Math.round(performance.now() - t0), code: code, err: ok ? '' : (err || 'empty') };
 }
-var probeCache = new Map(), probeStore = Promise.resolve();
-function probeKeyOf(url, allowed, size, digest) {
+var probeCache = new Map<string, ProbeEntry>(), probeStore: Promise<WorkerProbeState> = Promise.resolve({ entries: {}, site: null, stats: {} });
+function probeKeyOf(url: string, allowed: RouteChoice[], size: number, digest: string): string {
   var p = parseAssetUrl(url), base = p ? (p.owner + '/' + p.repo).toLowerCase() + '@' + p.tag + '/' + p.asset : url;
   return base + '\n' + (size || 0) + '\n' + (digest || '') + '\n' + allowed.map(function (r) { return r.prefix; }).join('\n');
 }
-function probeExpiry(entry, site) {
-  if (!Number.isFinite(entry?.ts) || !Array.isArray(entry.list) || !entry.list.length) return 0;
-  return entry.ts + (site ? SITE_PROBE_TTL : entry.list.some(function (r) { return r?.ok; }) ? PROBE_TTL_OK : PROBE_TTL_FAIL);
+function probeExpiry(entry: { ts: number; list: unknown[] } | null | undefined, site: boolean): number {
+  if (!entry || !Number.isFinite(entry.ts) || !Array.isArray(entry.list) || !entry.list.length) return 0;
+  return entry.ts + (site ? SITE_PROBE_TTL : entry.list.some(function (r: any) { return r?.ok; }) ? PROBE_TTL_OK : PROBE_TTL_FAIL);
 }
-function freshReport(entry, site) {
+function freshReport<T>(entry: { ts: number; list: T[] } | null | undefined, site: boolean): { ts: number; expiresAt: number; list: T[] } | null {
+  if (!entry) return null;
   var expiresAt = probeExpiry(entry, site);
   return expiresAt > Date.now() ? { ts: entry.ts, expiresAt: expiresAt, list: entry.list } : null;
 }
-function memoryReport(key, site) {
+function memoryReport(key: string, site: boolean): ProbeReport | null {
   var hit = probeCache.get(key), report = freshReport(hit, site);
   if (!report) probeCache.delete(key);
   return report;
 }
-function rememberReport(key, entry, site) {
+function rememberReport(key: string, entry: ProbeEntry | null | undefined, site: boolean): ProbeReport | null {
   var report = freshReport(entry, site);
-  if (report) probeCache.set(key, entry);
+  if (report) probeCache.set(key, entry!);
   return report;
 }
-async function readStoredProbe(key) {
+async function readStoredProbe(key: string): Promise<{ list: ProbeRow[]; remaining: number } | null> {
   var entry = (await probeStorage()).entries[key];
   var report = freshReport(entry, false);
   return report ? { list: report.list, remaining: report.expiresAt - Date.now() } : null;
 }
 // Keep disk cleanup and probe writes in one queue so expiry cannot erase a newly measured result.
-function probeStorage(update, rearm) {
+function probeStorage(update?: ((state: WorkerProbeState) => void) | null, rearm?: boolean): Promise<WorkerProbeState> {
   var work = probeStore.then(async function () {
-    var data = await chrome.storage.local.get(['routeCache', 'siteProbe', 'mirrorStats']);
+    var data: any = await chrome.storage.local.get(['routeCache', 'siteProbe', 'mirrorStats']);
     // Snapshot before update(): state.stats aliases data.mirrorStats, so mutating it in place would hide real changes.
     var origStatsJson = JSON.stringify(data.mirrorStats || {});
-    var original = data.routeCache?.entries || {};
-    var state = { entries: Object.assign(Object.create(null), original), site: data.siteProbe || null, stats: data.mirrorStats || {} };
+    var original: Record<string, ProbeEntry> = data.routeCache?.entries || {};
+    var state: WorkerProbeState = { entries: Object.assign(Object.create(null), original), site: data.siteProbe || null, stats: data.mirrorStats || {} };
     if (update) update(state);
     var now = Date.now();
     for (var [memoryKey, memoryEntry] of probeCache) if (probeExpiry(memoryEntry, false) <= now) probeCache.delete(memoryKey);
@@ -242,10 +251,10 @@ function probeStorage(update, rearm) {
     var keep = new Set(keys);
     for (var k of Object.keys(state.entries)) if (!keep.has(k)) delete state.entries[k];
     if (probeExpiry(state.site, true) <= now) state.site = null;
-    var cleanStats = {};
+    var cleanStats: Record<string, MirrorStatRecord> = {};
     for (var [origin, rec] of Object.entries(state.stats || {})) {
       if (siteBase(origin) !== origin || !rec || typeof rec !== 'object') continue;
-      var nextRec = {};
+      var nextRec: MirrorStatRecord = {};
       if (webStatFresh(rec.web)) nextRec.web = rec.web;
       if (preStatFresh(rec.pre)) nextRec.pre = rec.pre;
       if (dlStatFresh(rec.dl)) nextRec.dl = rec.dl;
@@ -259,10 +268,10 @@ function probeStorage(update, rearm) {
         return Math.max(cleanStats[b].web?.ts || 0, cleanStats[b].dl?.ts || 0, cleanStats[b].pre?.ts || 0) -
           Math.max(cleanStats[a].web?.ts || 0, cleanStats[a].dl?.ts || 0, cleanStats[a].pre?.ts || 0);
       });
-      cleanStats = Object.fromEntries(ordered.slice(0, statLimit).map(function (k) { return [k, cleanStats[k]]; }));
+      cleanStats = Object.fromEntries(ordered.slice(0, statLimit).map(function (k) { return [k, cleanStats[k]]; })) as Record<string, MirrorStatRecord>;
       statsJson = JSON.stringify(cleanStats);
     }
-    var put = {}, remove = [];
+    var put: Record<string, unknown> = {}, remove: string[] = [];
     if (!keys.length && data.routeCache) remove.push('routeCache');
     else if (keys.length !== Object.keys(original).length || keys.some(function (k) { return original[k] !== state.entries[k]; })) {
       put.routeCache = { entries: state.entries };
@@ -275,8 +284,8 @@ function probeStorage(update, rearm) {
     if (remove.length) await chrome.storage.local.remove(remove);
     if (rearm || writes || remove.length) {
       var statExp = Object.values(cleanStats).flatMap(function (r) {
-        return [r.web && (r.web.ts + (r.web.ok ? SITE_PROBE_TTL : SITE_PROBE_FAIL_TTL)),
-          r.pre && (r.pre.ts + PRE_PROBE_TTL), r.dl && (r.dl.ts + (r.dl.ok ? PROBE_TTL_OK : PROBE_TTL_FAIL))].filter(Number.isFinite);
+        return [r.web && ((r.web.ts || 0) + (r.web.ok ? SITE_PROBE_TTL : SITE_PROBE_FAIL_TTL)),
+          r.pre && (r.pre.ts + PRE_PROBE_TTL), r.dl && (r.dl.ts + (r.dl.ok ? PROBE_TTL_OK : PROBE_TTL_FAIL))].filter(function (n): n is number { return Number.isFinite(n); });
       });
       var next = Math.min(probeExpiry(state.site, true) || Infinity, ...statExp, ...keys.map(function (k) { return probeExpiry(state.entries[k], false); }));
       try {
@@ -286,13 +295,13 @@ function probeStorage(update, rearm) {
     }
     return state;
   });
-  probeStore = work.then(function (s) { return s; }, function (e) {
+  probeStore = work.then(function (s) { return s; }, function (e: any) {
     console.error('[GRS] probe storage failed:', e);
-    return { entries: {}, site: null, stats: {} };
+    return { entries: {}, site: null, stats: {} } as WorkerProbeState;
   });
   return work;
 }
-async function measure(url, asset, allowed, force, allowFetch) {
+async function measure(url: string, asset: ReleaseAsset, allowed: RouteChoice[], force?: boolean, allowFetch?: boolean): Promise<ProbeReport | null> {
   var current = await getSettings();
   var selected = allowed.slice();
   var pref = prefPrefix(current.preferRoute);
@@ -308,40 +317,40 @@ async function measure(url, asset, allowed, force, allowFetch) {
     if (allowFetch === false) return null;
   }
   return onceApi('probe:' + key, async function () {
-    var routes = await Promise.all(selected.map(async function (r) {
+    var routes = await Promise.all(selected.map(async function (r): Promise<ProbeRow | null> {
       return !r.prefix || await hasOrigin(r.prefix) ? probeOne(r, url, asset.size) : null;
     }));
-    var rows = routes.filter(Boolean).sort(function (a, b) {
+    var rows = routes.filter(function (r): r is ProbeRow { return !!r; }).sort(function (a, b) {
       if (a.ok !== b.ok) return a.ok ? -1 : 1;
       if (a.ok) return (b.bps || 0) - (a.bps || 0);
       return (a.ms || 99999) - (b.ms || 99999);
     });
-    var entry = { ts: Date.now(), list: rows };
+    var entry: ProbeEntry = { ts: Date.now(), list: rows };
     await probeStorage(function (state) { state.entries[key] = entry; });
     return rememberReport(key, entry, false);
   });
 }
-function measuredRow(rows, prefix) { return rows ? rows.find(function (r) { return r.prefix === prefix; }) : null; }
-async function routeOrder(t, s, publicAsset) {
+function measuredRow(rows: MeasureRow[] | null | undefined, prefix: string): MeasureRow | null { return rows ? rows.find(function (r) { return r.prefix === prefix; }) || null : null; }
+async function routeOrder(t: Task, s: Settings, publicAsset: ReleaseAsset): Promise<RouteChoice[]> {
   var all = await allowedRoutes(s, publicAsset), pref = prefPrefix(s.preferRoute);
   if (pref === '' || all.length === 1) return [DIRECT];
-  var storedStats = (await probeStorage()).stats || {};
+  var storedStats: Record<string, MirrorStatRecord> = (await probeStorage()).stats || {};
   // Reuse fresh unified-probe download speeds so probing once benefits downloads right away.
-  var cachedBps = {};
+  var cachedBps: Record<string, number> = {};
   for (var m of all) {
     if (!m.prefix) continue;
     var dl = storedStats[siteBase(m.prefix)]?.dl;
-    if (dlStatFresh(dl) && dl.ok && dl.bps > 0) cachedBps[m.prefix] = dl.bps;
+    if (dl && dlStatFresh(dl) && dl.ok && dl.bps > 0) cachedBps[m.prefix] = dl.bps;
   }
-  var measured = (await measure(t.url, publicAsset, all, false, !!s.autoProbe))?.list;
+  var measured: MeasureRow[] | undefined = (await measure(t.url, publicAsset, all, false, !!s.autoProbe))?.list;
   if (Object.keys(cachedBps).length) {
     measured = (measured || []).filter(function (r) { return !cachedBps[r.prefix]; });
     for (var m2 of all) if (cachedBps[m2.prefix]) measured.push({ prefix: m2.prefix, ok: true, bps: cachedBps[m2.prefix] });
   }
   var verified = await allowedRoutes(await getSettings(), publicAsset);
-  function stillAllowed(prefix) { return !prefix || verified.some(function (x) { return x.prefix === prefix; }); }
+  function stillAllowed(prefix: string): boolean { return !prefix || verified.some(function (x) { return x.prefix === prefix; }); }
   var directRow = measuredRow(measured, '');
-  var direct = { name: DIRECT.name, prefix: '', bps: directRow?.ok ? directRow.bps || 0 : 0 };
+  var direct: RouteChoice = { name: DIRECT.name, prefix: '', bps: directRow?.ok ? directRow.bps || 0 : 0 };
   if (pref) {
     var chosen = all.find(function (r) { return r.prefix === pref; });
     if (!chosen || !stillAllowed(pref)) return [DIRECT];
@@ -355,31 +364,31 @@ async function routeOrder(t, s, publicAsset) {
     if (!mirrors.length) return [DIRECT];
     return [{ name: mirrors[0].name, prefix: mirrors[0].prefix, bps: 0 }, direct];
   }
-  var okMirrors = mirrors.map(function (r) { return { name: r.name, prefix: r.prefix, row: measuredRow(measured, r.prefix) }; })
+  var okMirrors: RouteChoice[] = mirrors.map(function (r) { return { name: r.name, prefix: r.prefix, row: measuredRow(measured, r.prefix) }; })
     .filter(function (x) { return x.row?.ok; })
-    .sort(function (a, b) { return (b.row.bps || 0) - (a.row.bps || 0); })
+    .sort(function (a, b) { return (b.row?.bps || 0) - (a.row?.bps || 0); })
     .slice(0, 4)
-    .map(function (x) { return { name: x.name, prefix: x.prefix, bps: x.row.bps || 0 }; });
+    .map(function (x): RouteChoice { return { name: x.name, prefix: x.prefix, bps: x.row?.bps || 0 }; });
   if (!okMirrors.length) return [DIRECT];
   if (!directRow?.ok) return okMirrors.concat([direct]);
   return okMirrors.concat([direct]).sort(function (a, b) { return (b.bps || 0) - (a.bps || 0); });
 }
-function off(payload) { return chrome.runtime.sendMessage(Object.assign({ target: 'offscreen' }, payload)); }
-async function hasOff() { return (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [OFF] })).length > 0; }
-async function ensureOff() {
+function off(payload: Record<string, any>): Promise<any> { return chrome.runtime.sendMessage(Object.assign({ target: 'offscreen' }, payload)); }
+async function hasOff(): Promise<boolean> { return (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'], documentUrls: [OFF] })).length > 0; }
+async function ensureOff(): Promise<void> {
   if (await hasOff()) return;
   if (!creating) creating = chrome.offscreen.createDocument({ url: 'src/off.html', reasons: ['BLOBS'],
     justification: '匿名请求公开 Release 附件分片，在本地校验和拼接文件' }).finally(function () { creating = null; });
   await creating;
 }
-async function start(t, s) {
+async function start(t: Task, s: Settings): Promise<void> {
   var attempt = (t.attempt || 0) + 1, mirrorEpoch = mirrorRevision; t.attempt = attempt;
   function alive() { return LIVE.has(t.status) && t.attempt === attempt; }
   function current() { return alive() && t.status === 'probing'; }
   function abandoned() { return !alive() || mirrorRevision !== mirrorEpoch; }
   try {
     var check = !t.single && s.segEnabled && (mirrorEnabled(s) || (t.size > MB && t.size <= s.segMaxMB * MB));
-    var pub = check ? await verifiedPublicAsset(t.url) : null;
+    var pub: ReleaseAsset | null = check ? await verifiedPublicAsset(t.url) : null;
     if (abandoned() || !current()) return;
     if (pub?.size && pub.size <= s.segMaxMB * MB) {
       var order = await routeOrder(t, await getSettings(), pub);
@@ -416,7 +425,7 @@ async function start(t, s) {
     else if (current() && !abandoned()) await native(t, t.url, DIRECT.name);
   }
 }
-async function native(t, url, route) {
+async function native(t: Task, url: string, route: string): Promise<void> {
   t.opening = true; t.route = route; fileNames.set(url, t.path);
   try {
     var id = await dl('download', { url: url, filename: t.path, conflictAction: 'uniquify', saveAs: false });
@@ -431,12 +440,12 @@ async function native(t, url, route) {
   } catch (e) { nativeIssue(t, 'NETWORK_FAILED'); }
   finally { t.opening = false; await persist(); pump(); }
 }
-function nativeIssue(t, error) {
+function nativeIssue(t: Task, error: string): void {
   if (!LIVE.has(t.status)) return;
   if (t.dlId != null) active.delete(t.dlId);
   delete t.dlId;
   if (error === 'USER_CANCELED') { finish(t, 'canceled', '已取消'); return; }
-  var terminal = { SERVER_BAD_CONTENT: '附件不存在或没有访问权限。私有附件请先在 GitHub 网页登录。',
+  var terminal: Record<string, string> = { SERVER_BAD_CONTENT: '附件不存在或没有访问权限。私有附件请先在 GitHub 网页登录。',
     SERVER_FORBIDDEN: 'GitHub 拒绝下载。私有附件请先在 GitHub 网页登录。', SERVER_UNAUTHORIZED: '请先在 GitHub 网页登录。',
     FILE_NO_SPACE: '下载目录空间不足', FILE_ACCESS_DENIED: '无法写入下载目录',
     FILE_NAME_TOO_LONG: '文件名过长', FILE_BLOCKED: '浏览器阻止了此文件', FILE_FAILED: '浏览器无法写入下载文件' };
@@ -451,7 +460,7 @@ function nativeIssue(t, error) {
     persist(); pump();
   }).catch(function () { finish(t, 'failed', '无法读取下载设置'); });
 }
-function reconcile(item, t) {
+function reconcile(item: chrome.downloads.DownloadItem, t: Task): void {
   if (!t || t.dlId !== item.id || !LIVE.has(t.status)) return;
   if (item.totalBytes > 0) t.total = item.totalBytes;
   if (Number.isFinite(item.bytesReceived)) {
@@ -463,16 +472,16 @@ function reconcile(item, t) {
     t.received = item.bytesReceived;
   }
   if (item.state === 'complete') finish(t, 'done');
-  else if (item.paused || item.error === 'USER_PAUSED') { t.status = 'paused'; t.speed = 0; }
+  else if (item.paused || (item.error as string) === 'USER_PAUSED') { t.status = 'paused'; t.speed = 0; }
   else if (item.state === 'interrupted') nativeIssue(t, item.error || 'NETWORK_FAILED');
   else if (!t.controlling && !t.opening) t.status = 'downloading';
 }
-function syncProgress() {
+function syncProgress(): void {
   for (var id of active.keys()) dl('search', { id: id }).then(function (rows) {
-    if (rows[0]) reconcile(rows[0], active.get(rows[0].id));
+    if (rows[0]) reconcile(rows[0], active.get(rows[0].id)!);
   }).catch(function () {});
 }
-function fallback(t) {
+function fallback(t: Task): void {
   if (!LIVE.has(t.status)) return;
   if (t.blob) { fileNames.delete(t.blob); off({ type: 'seg-revoke', url: t.blob }).catch(function () {}); }
   if (t.dlId != null) active.delete(t.dlId);
@@ -482,20 +491,20 @@ function fallback(t) {
   if (t.status !== 'paused') t.status = 'queued';
   persist(); pump();
 }
-async function segmentResult(m) {
+async function segmentResult(m: OffMessage): Promise<Record<string, any>> {
   var t = segments.get(m.id);
   if (!t || !LIVE.has(t.status) || t.mirrorRevoked) {
     if (m.type === 'seg-done' && !tasks.some(function (x) { return x.blob === m.url; })) off({ type: 'seg-revoke', url: m.url }).catch(function () {});
     return {};
   }
   if (m.type === 'seg-progress') {
-    if (m.total === t.size && Number.isFinite(m.received)) t.received = Math.min(t.size, Math.max(0, m.received));
+    if (m.total === t.size && Number.isFinite(m.received)) t.received = Math.min(t.size, Math.max(0, m.received!));
     if (Array.isArray(m.lanes)) t.lanes = m.lanes;
     if (t.status !== 'paused') t.speed = Math.max(0, Number(m.speed) || 0);
   } else if (m.type === 'seg-done') {
     if (m.total !== t.size || typeof m.url !== 'string' || !m.url.startsWith('blob:' + ROOT)) fallback(t);
     else {
-      segments.delete(t.id); t.segmented = false; t.blob = m.url; t.received = m.total;
+      segments.delete(t.id); t.segmented = false; t.blob = m.url; t.received = m.total!;
       var savedBlob = persist();
       await savedBlob;
       if (!LIVE.has(t.status) || t.blob !== m.url) return { ok: true };
@@ -505,7 +514,7 @@ async function segmentResult(m) {
   } else fallback(t);
   return { ok: true };
 }
-async function control(t, type) {
+async function control(t: Task | undefined, type: string): Promise<SimpleReply> {
   if (!t || !LIVE.has(t.status)) throw new Error('该任务已结束或不存在');
   if (t.controlling) throw new Error('正在处理该任务，请稍后再试');
   t.controlling = true;
@@ -545,7 +554,7 @@ async function control(t, type) {
   } finally { delete t.controlling; persist(); pump(); }
 }
 
-async function stopMirrorSegments(match) {
+async function stopMirrorSegments(match: (origin: string) => boolean): Promise<void> {
   var changed = [];
   for (var t of Array.from(segments.values())) {
     if (!t.mirrorOrigins?.some(match)) continue;
@@ -563,9 +572,9 @@ async function stopMirrorSegments(match) {
   pump();
 }
 
-function mirrorEnabled(s) { return !!(s.ghBoost || s.useMirrors); }
-var saveChain = Promise.resolve();
-function saveAndNotify(patch) {
+function mirrorEnabled(s: Settings): boolean { return !!(s.ghBoost || s.useMirrors); }
+var saveChain: Promise<unknown> = Promise.resolve();
+function saveAndNotify(patch?: Record<string, any>): Promise<{ settings: Settings }> {
   patch = Object.assign({}, patch || {});
   if (typeof patch.ghBoost === 'boolean' && typeof patch.useMirrors !== 'boolean') patch.useMirrors = patch.ghBoost;
   if (typeof patch.useMirrors === 'boolean' && typeof patch.ghBoost !== 'boolean') patch.ghBoost = patch.useMirrors;
@@ -586,25 +595,25 @@ function saveAndNotify(patch) {
     }
     await syncMirrorScript();
     var tabs = await chrome.tabs.query({ url: GITHUB_ORIGIN + '/*' }).catch(function () { return []; });
-    for (var t of tabs) chrome.tabs.sendMessage(t.id, { type: 'settings-updated', settings: pageSettings(settings) }, { frameId: 0 }).catch(function () {});
+    for (var t of tabs) chrome.tabs.sendMessage(t.id!, { type: 'settings-updated', settings: pageSettings(settings) }, { frameId: 0 }).catch(function () {});
     pump(); return { settings: settings };
   });
   saveChain = work.catch(function () {}); return work;
 }
-function candidateKind(stats, origin, fallback) {
+function candidateKind(stats: Record<string, MirrorStatRecord>, origin: string, fallback: string): string {
   return stats[origin]?.web?.kind || fallback || 'path';
 }
-function poolSiteFor(origin, kind) {
+function poolSiteFor(origin: string, kind: string): Site | null {
   var base = siteBase(origin);
   return base ? { name: new URL(base).host, base: base, kind: kind === 'prefix' ? 'prefix' : 'path' } : null;
 }
-async function uiRoutes() {
+async function uiRoutes(): Promise<MirrorPoolState> {
   var s = await getSettings(), [cands, stored] = await Promise.all([candidatePool(), probeStorage()]);
   var stats = stored.stats || {};
   function pruneFresh() {
     var fresh = (stored.stats || {}), dirty = false;
     for (var k of Object.keys(fresh)) {
-      var rec = fresh[k] || {};
+      var rec: MirrorStatRecord = fresh[k] || {};
       if (rec.web && !webStatFresh(rec.web)) { delete rec.web; dirty = true; }
       if (rec.pre && !preStatFresh(rec.pre)) { delete rec.pre; dirty = true; }
       if (rec.dl && !dlStatFresh(rec.dl)) { delete rec.dl; dirty = true; }
@@ -617,7 +626,7 @@ async function uiRoutes() {
     var snap = stats;
     await mirrorStatStorage(function (live) {
       for (var k2 of Object.keys(live)) {
-        var rec2 = live[k2] || {};
+        var rec2: MirrorStatRecord = live[k2] || {};
         if (rec2.web && !webStatFresh(rec2.web)) delete rec2.web;
         if (rec2.pre && !preStatFresh(rec2.pre)) delete rec2.pre;
         if (rec2.dl && !dlStatFresh(rec2.dl)) delete rec2.dl;
@@ -626,24 +635,25 @@ async function uiRoutes() {
     });
   }
   var set = poolOriginSet(s);
-  var candidates = cands.map(function (c) {
+  var candidates: MirrorRow[] = cands.map(function (c) {
     var enabled = c.authorized && (set ? set.has(c.origin) : true);
     return Object.assign({}, c, { enabled: enabled, web: stats[c.origin]?.web || null, pre: stats[c.origin]?.pre || null, dl: stats[c.origin]?.dl || null });
   });
   var sites = cands.filter(function (c) { return c.authorized; }).map(function (c) {
     return poolSiteFor(c.origin, candidateKind(stats, c.origin, c.knownKind ? c.kind : 'path'));
   });
-  var siteRows = candidates.filter(function (c) { return c.authorized && c.web; }).map(function (c) {
-    var w = c.web;
+  var siteRows: SiteProbeRow[] = candidates.filter(function (c) { return c.authorized && c.web; }).map(function (c): SiteProbeRow {
+    var w = c.web!;
     return { name: c.host, base: c.origin, kind: w.kind || 'path', ok: !!w.ok, ms: w.ms, ttfb: w.ttfb || w.ms, code: w.code || 0, reason: w.reason || '', final: w.final || '', ts: w.ts };
   });
   siteRows.sort(function (a, b) { return (b.ok ? 1 : 0) - (a.ok ? 1 : 0) || a.ms - b.ms; });
-  var siteProbe = siteRows.length ? { ts: siteRows[0].ts || Date.now(), list: siteRows } : null;
-  return { pool: POOL_INFO, settings: s, candidates: candidates, routes: [DIRECT].concat(cands.filter(function (c) { return c.inRoutes || c.authorized; }).map(function (c) { return { name: c.name, prefix: c.prefix, authorized: c.authorized, enabled: c.enabled }; })), sites: sites, siteProbe: siteProbe };
+  var siteProbe: SiteProbeEntry | null = siteRows.length ? { ts: siteRows[0].ts || Date.now(), list: siteRows } : null;
+  var routes: RouteRow[] = [DIRECT].concat(cands.filter(function (c) { return c.inRoutes || c.authorized; }).map(function (c): RouteRow { return { name: c.name, prefix: c.prefix, authorized: c.authorized, enabled: c.enabled }; }));
+  return { pool: POOL_INFO, settings: s, candidates: candidates, routes: routes, sites: sites, siteProbe: siteProbe };
 }
 // User confirmed a set of backups (and usually granted permissions for them in the UI).
-async function poolSet(patch) {
-  var p = {};
+async function poolSet(patch: Record<string, any>): Promise<MirrorPoolState> {
+  var p: Record<string, any> = {};
   if (Array.isArray(patch.enabledMirrors)) {
     var clean = cleanEnabledMirrors(patch.enabledMirrors);
     var flags = await Promise.all(clean.map(function (o) { return hasOrigin(o); }));
@@ -655,17 +665,17 @@ async function poolSet(patch) {
   var saved = await saveAndNotify(p);
   return Object.assign({}, saved, await uiRoutes());
 }
-async function enabledPoolSites(s, stats) {
-  var set = poolOriginSet(s), cands = await candidatePool(), out = [];
+async function enabledPoolSites(s: Settings, stats?: Record<string, MirrorStatRecord> | null): Promise<Site[]> {
+  var set = poolOriginSet(s), cands = await candidatePool(), out: Array<Site | null> = [];
   for (var c of cands) {
     if (!c.authorized) continue;
     if (set ? set.has(c.origin) : true) out.push(poolSiteFor(c.origin, candidateKind(stats || (await probeStorage()).stats || {}, c.origin, c.knownKind ? c.kind : 'path')));
   }
-  return out.filter(Boolean);
+  return out.filter(function (site): site is Site { return !!site; });
 }
-function siteReason(r) {
+function siteReason(r: { reason?: string; err?: string; final?: string } | null | undefined): string {
   var reason = r?.reason || r?.err || '';
-  if (reason === 'redirect') return '跳转到 ' + (r.final || '其他站点');
+  if (reason === 'redirect') return '跳转到 ' + (r?.final || '其他站点');
   if (reason === 'timeout') return '连接超时';
   if (reason === 'dead') return '无法连接';
   if (reason === 'rate-limit') return '限流页';
@@ -678,26 +688,26 @@ function siteReason(r) {
   if (reason.startsWith('http:')) return 'HTTP ' + reason.slice(5);
   return '不可用';
 }
-function candidateWebStillOk(origin) {
+function candidateWebStillOk(origin: unknown): boolean | Promise<boolean> {
   var base = siteBase(origin);
   if (!base) return false;
   try { if (UNSAFE_SITE_HOSTS.includes(new URL(base).hostname)) return false; } catch (e) { return false; }
   return hasOrigin(base);
 }
-async function siteStillAvailable(site) {
+async function siteStillAvailable(site: Site | null | undefined): Promise<boolean> {
   return candidateWebStillOk(site?.base);
 }
-async function siteStillAuthorized(site) {
+async function siteStillAuthorized(site: Site | null | undefined): Promise<boolean> {
   var s = await getSettings();
   if (!mirrorEnabled(s)) return false;
   var base = siteBase(site?.base);
   if (!base || !poolAllows(s, base)) return false;
   return candidateWebStillOk(base);
 }
-async function probeSiteOne(site, githubPath, guard) {
+async function probeSiteOne(site: Site, githubPath?: string, guard?: () => boolean | Promise<boolean>): Promise<SiteProbeRow> {
   var t0 = Date.now(), perfStart = performance.now(), c = new AbortController(), timer = setTimeout(function () { c.abort(); }, 4500);
   var base = siteBase(site?.base), code = 0, ttfb = 0, target = '';
-  function result(reason, final) {
+  function result(reason: string, final?: string): SiteProbeRow {
     return { name: site.name, base: base, kind: site.kind, ok: !reason, ms: Date.now() - t0, ttfb: ttfb || Math.max(1, Date.now() - t0), code: code, reason: reason, final: final || target || '' };
   }
   try {
@@ -708,7 +718,7 @@ async function probeSiteOne(site, githubPath, guard) {
       redirect: 'error', signal: c.signal });
     ttfb = Math.max(1, Math.round(performance.now() - perfStart));
     code = res.status;
-    var finalUrl = '';
+    var finalUrl: URL | null = null;
     try { finalUrl = new URL(res.url); } catch (e) {}
     if (!finalUrl || finalUrl.origin !== base) {
       await res.body?.cancel();
@@ -742,23 +752,23 @@ async function probeSiteOne(site, githubPath, guard) {
     } else text = String(await res.text()).slice(0, 65536);
     var limited = /too many requests|rate limit exceeded|请求过于频繁|访问过于频繁|访问人数过多/i.test(text.slice(0, 1200));
     return result(limited ? 'rate-limit' : (LOOKS_GITHUB.test(text) ? '' : 'not-github'));
-  } catch (e) {
+  } catch (e: any) {
     ttfb = Math.max(1, Math.round(performance.now() - perfStart));
     return result(e?.name === 'AbortError' ? 'timeout' : 'dead');
   } finally { clearTimeout(timer); }
 }
-async function probeCandidateWeb(cand, githubPath, guard) {
+async function probeCandidateWeb(cand: any, githubPath?: string, guard?: () => boolean | Promise<boolean>): Promise<SiteProbeRow> {
   var base = siteBase(cand?.base || cand?.origin || cand);
-  if (!base) return { base: '', ok: false, reason: 'invalid', ms: 0, ttfb: 0, code: 0 };
+  if (!base) return { base: '', kind: 'path', ok: false, reason: 'invalid', ms: 0, ttfb: 0, code: 0, final: '' };
   var name = new URL(base).host;
   var stats = (await probeStorage()).stats || {};
   var knownKind = cand?.kind && cand.kind !== 'auto' ? cand.kind : (stats[base]?.web?.kind || (cand?.knownKind ? cand.kind : null));
-  var kinds = knownKind ? [knownKind, knownKind === 'path' ? 'prefix' : 'path'] : (cand?.inSites && !cand?.inRoutes ? ['path', 'prefix'] : ['prefix', 'path']);
+  var kinds: SiteKind[] = knownKind ? [knownKind, knownKind === 'path' ? 'prefix' : 'path'] : (cand?.inSites && !cand?.inRoutes ? ['path', 'prefix'] : ['prefix', 'path']);
   var target = typeof githubPath === 'string' && githubPath ? githubPath : GITHUB_ORIGIN + '/octocat/Hello-World';
   var isDefault = target.endsWith('/octocat/Hello-World');
-  var last = null;
+  var last: SiteProbeRow | null = null;
   for (var kind of kinds) {
-    var site = { name: name, base: base, kind: kind };
+    var site: Site = { name: name, base: base, kind: kind };
     last = await probeSiteOne(site, target, guard);
     if (last.ok) return Object.assign({}, last, { kind: kind });
     if (last.reason === 'timeout' || last.reason === 'dead' || last.reason === 'unauthorized') return last;
@@ -770,65 +780,67 @@ async function probeCandidateWeb(cand, githubPath, guard) {
       if (last.reason === 'timeout' || last.reason === 'dead' || last.reason === 'unauthorized') return last;
     }
   }
-  return last || { name: name, base: base, kind: kinds[0], ok: false, reason: 'dead', ms: 0, ttfb: 0, code: 0 };
+  return last || { name: name, base: base, kind: kinds[0], ok: false, reason: 'dead', ms: 0, ttfb: 0, code: 0, final: '' };
 }
-function precheckCandidate(origin) {
+function precheckCandidate(origin: unknown): Promise<PrecheckResult> {
   var base = siteBase(origin);
   if (!base) return Promise.resolve({ ok: false, ms: 0, reason: 'invalid' });
   var c = new AbortController(), timer = setTimeout(function () { c.abort(); }, 4000), start = performance.now();
-  return (async function () {
+  return (async function (): Promise<PrecheckResult> {
     try {
       var res = await fetch(base + '/octocat/Hello-World', {
         mode: 'no-cors', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', signal: c.signal
       });
       var ms = Math.max(1, Math.round(performance.now() - start));
       return { ok: true, ms: ms, opaque: res.type === 'opaque' };
-    } catch (e) {
+    } catch (e: any) {
       return { ok: false, ms: Math.max(1, Math.round(performance.now() - start)), reason: e?.name === 'AbortError' ? 'timeout' : 'dead' };
     } finally { clearTimeout(timer); }
   })();
 }
-function runPool(items, size, fn) {
-  var out = new Array(items.length), index = 0, n = Math.max(1, Math.min(size, items.length));
+function runPool<T, R>(items: T[], size: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
+  var out = new Array<R>(items.length), index = 0, n = Math.max(1, Math.min(size, items.length));
   if (!items.length) return Promise.resolve([]);
-  return Promise.all(Array.from({ length: n }, async function () {
+  return Promise.all(Array.from({ length: n }, async function (): Promise<void> {
     while (index < items.length) { var i = index++; out[i] = await fn(items[i], i); }
   })).then(function () { return out; });
 }
-function matchedSiteReport(entry, sites) {
+function matchedSiteReport(entry: SiteProbeEntry | null | undefined, sites: Site[]): SiteProbeReport | null {
   var report = freshReport(entry, true);
-  return report && report.list.length === sites.length && sites.every(function (site) {
-    return report.list.some(function (r) { return r?.base === site.base && r.kind === site.kind; });
+  if (!report || report.list.length !== sites.length) return null;
+  var list = report.list;
+  return sites.every(function (site) {
+    return list.some(function (r) { return r?.base === site.base && r.kind === site.kind; });
   }) ? report : null;
 }
-async function authorizedSites() {
+async function authorizedSites(): Promise<Site[]> {
   var s = await getSettings();
   return enabledPoolSites(s);
 }
-async function probeSites(force) {
+async function probeSites(force: boolean): Promise<SiteProbeReport> {
   var sites = await authorizedSites();
   if (!sites.length) return { list: [] };
-  var stats = (await probeStorage()).stats || {};
+  var stats: Record<string, MirrorStatRecord> = (await probeStorage()).stats || {};
   if (!force) {
     var cached = matchedSiteReport((await probeStorage()).site, sites);
     if (cached) return cached;
-    var cachedList = [];
+    var cachedList: SiteProbeRow[] = [];
     for (var site of sites) {
       var w = stats[site.base]?.web;
-      if (!webStatFresh(w) || w.kind !== site.kind) { cachedList = []; break; }
-      cachedList.push(Object.assign({}, site, { ok: !!w.ok, ms: w.ms, ttfb: w.ttfb || w.ms, code: w.code || 0, reason: w.reason || '', final: w.final || '' }));
+      if (!webStatFresh(w) || w!.kind !== site.kind) { cachedList = []; break; }
+      cachedList.push(Object.assign({}, site, { ok: !!w!.ok, ms: w!.ms, ttfb: w!.ttfb || w!.ms, code: w!.code || 0, reason: w!.reason || '', final: w!.final || '' }));
     }
     if (cachedList.length) {
       cachedList.sort(function (a, b) { if (a.ok !== b.ok) return a.ok ? -1 : 1; return a.ms - b.ms; });
       return { ts: stats[sites[0].base]?.web?.ts || Date.now(), expiresAt: Date.now() + SITE_PROBE_TTL, list: cachedList, cached: true };
     }
   }
-  var list = await Promise.all(sites.map(async function (site) {
+  var list = await Promise.all(sites.map(async function (site): Promise<SiteProbeRow> {
     var r = await probeCandidateWeb(site, GITHUB_ORIGIN + '/octocat/Hello-World', function () { return siteStillAvailable(site); });
     return Object.assign({}, site, r, { ms: r.ms });
   }));
   list.sort(function (a, b) { if (a.ok !== b.ok) return a.ok ? -1 : 1; return a.ms - b.ms; });
-  var entry = { ts: Date.now(), list: list }, report = matchedSiteReport(entry, await authorizedSites());
+  var entry: SiteProbeEntry = { ts: Date.now(), list: list }, report = matchedSiteReport(entry, await authorizedSites());
   if (!report) throw new Error('镜像地址或授权已变化，请重新检测');
   await probeStorage(function (state) { state.site = entry; });
   await mirrorStatStorage(function (stats) {
@@ -839,17 +851,17 @@ async function probeSites(force) {
 // Main unified speed test: probes EVERY candidate, not only already-granted ones.
 // Unauthorized origins get an anonymous no-cors reachability/TTFB pre-check.
 // Authorized origins get full GitHub page validation and (when an asset is available) Range speed tests.
-async function probePool(input) {
+async function probePool(input?: Record<string, any>): Promise<ProbePoolReply> {
   input = input || {};
-  var all = await candidatePool(), targets = all;
+  var all = await candidatePool(), targets: MirrorRow[] = all;
   if (Array.isArray(input.origins) && input.origins.length) {
-    var wanted = new Set(input.origins.map(siteBase).filter(Boolean));
+    var wanted = new Set<string>(input.origins.map(siteBase).filter(Boolean));
     targets = all.filter(function (c) { return wanted.has(c.origin); });
   }
   var githubPath = '', force = input.force !== false, wantDl = input.download !== false;
-  var repoCheck = typeof input.repo === 'string' && repoId(input.repo) ? isPublicRepo(repoId(input.repo)) : Promise.resolve(false);
+  var repoCheck: Promise<boolean> = typeof input.repo === 'string' && repoId(input.repo) ? isPublicRepo(repoId(input.repo)) : Promise.resolve(false);
   var hasAnyAuth = targets.some(function (c) { return c.authorized; });
-  var dlAssetPromise = wantDl && hasAnyAuth ? (async function () {
+  var dlAssetPromise: Promise<ReleaseAsset | null> = wantDl && hasAnyAuth ? (async function (): Promise<ReleaseAsset | null> {
     if (input.url && cleanAssetUrl(input.url)) {
       var exact = await verifiedPublicAsset(cleanAssetUrl(input.url));
       if (exact?.size && exact.digest && exact.size <= PROBE_DL_CAP) return exact;
@@ -860,10 +872,10 @@ async function probePool(input) {
   if (repoPublic) githubPath = GITHUB_ORIGIN + '/' + repoId(input.repo);
   // MV3 service workers idle out after ~30s without extension API calls; probing is mostly fetch.
   var keepAlive = setInterval(function () { try { chrome.runtime.getPlatformInfo().catch(function () {}); } catch (e) {} }, 20000);
-  var results;
+  var results: MirrorRow[];
   try {
-    results = await runPool(targets, 6, async function (c) {
-      var authorized = false, rec = {}, saveErr = '';
+    results = await runPool(targets, 6, async function (c): Promise<MirrorRow> {
+      var authorized = false, rec: MirrorStatRecord = {}, saveErr = '';
       try {
         authorized = await hasOrigin(c.origin);
         var st = (await probeStorage()).stats || {};
@@ -874,14 +886,14 @@ async function probePool(input) {
             rec.pre = Object.assign({}, pre, { ts: Date.now() });
           }
         } else {
-          if (!force && webStatFresh(st[c.origin]?.web) && st[c.origin].web.kind) {
-            rec.web = st[c.origin].web;
+          if (!force && webStatFresh(st[c.origin]?.web) && st[c.origin].web!.kind) {
+            rec.web = st[c.origin].web!;
           } else {
             var web = await probeCandidateWeb(Object.assign({}, c, { kind: c.knownKind ? c.kind : 'auto' }), githubPath, function () { return hasOrigin(c.origin); });
             rec.web = Object.assign({}, web, { ok: !!web.ok, kind: web.kind || 'path', ms: web.ms, ttfb: web.ttfb || web.ms, reason: web.reason || '', code: web.code || 0, final: web.final || '', ts: Date.now() });
           }
           if (dlAsset?.size && dlAsset.digest && dlAsset.size <= PROBE_DL_CAP) {
-            if (!force && dlStatFresh(st[c.origin]?.dl)) rec.dl = st[c.origin].dl;
+            if (!force && dlStatFresh(st[c.origin]?.dl)) rec.dl = st[c.origin].dl!;
             else {
               var d = await probeOne({ name: c.name, prefix: c.prefix }, dlAsset.url, dlAsset.size).catch(function () { return { ok: false, bps: 0, ms: 0, code: 0, err: 'dead' }; });
               rec.dl = { ok: !!d.ok, bps: d.bps || 0, ms: d.ms || 0, code: d.code || 0, err: d.err || '', ts: Date.now() };
@@ -889,15 +901,15 @@ async function probePool(input) {
           }
         }
         // One read-merge-write per origin so every finished row is durable even if the worker dies mid-run.
-        var patchRec = {};
+        var patchRec: MirrorStatRecord = {};
         if (rec.pre) patchRec.pre = rec.pre;
         if (rec.web) patchRec.web = rec.web;
         if (rec.dl) patchRec.dl = rec.dl;
         if (Object.keys(patchRec).length) {
           try { await mirrorStatStorage(function (stats) { stats[c.origin] = Object.assign({}, stats[c.origin], patchRec); }); }
-          catch (e) { saveErr = e?.message || 'storage-failed'; }
+          catch (e: any) { saveErr = e?.message || 'storage-failed'; }
         }
-      } catch (e) {
+      } catch (e: any) {
         // Never drop a row silently: keep an explicit failure record instead of omitting the origin.
         if (authorized) rec.web = rec.web || { ok: false, kind: c.knownKind ? c.kind : 'path', ms: 0, ttfb: 0, reason: 'dead', code: 0, final: '', ts: Date.now() };
         else rec.pre = rec.pre || { ok: false, ms: 0, reason: 'dead', ts: Date.now() };
@@ -912,52 +924,52 @@ async function probePool(input) {
       };
     });
   } finally { clearInterval(keepAlive); }
-  results = results.filter(Boolean);
+  results = results.filter(function (r): r is MirrorRow { return !!r; });
   results.sort(function (a, b) { return scoreOf(b) - scoreOf(a) || rowMs(a) - rowMs(b); });
   return { list: results, ts: Date.now(), dlAttempted: !!(wantDl && hasAnyAuth), dlMeasured: !!dlAsset?.size && dlAsset.size <= PROBE_DL_CAP };
 }
 var PROBE_DL_CAP = 64 * 1048576;
-function rowMs(x) { return (x.web?.ok ? (x.web.ttfb || x.web.ms) : 0) || (x.pre?.ok ? x.pre.ms : 0) || x.dl?.ms || 999999; }
-function scoreOf(x) {
+function rowMs(x: MirrorRow): number { return (x.web?.ok ? (x.web.ttfb || x.web.ms) : 0) || (x.pre?.ok ? x.pre.ms : 0) || x.dl?.ms || 999999; }
+function scoreOf(x: MirrorRow): number {
   if (x.web?.ok && x.dl?.ok) return 4;
   if (x.web?.ok) return 3;
   if (x.pre?.ok) return 2;
   if (x.dl?.ok) return 1;
   return 0;
 }
-async function syncMirrorScript() {
+async function syncMirrorScript(): Promise<boolean> {
   if (!chrome.scripting?.registerContentScripts) return false;
   try { await chrome.scripting.unregisterContentScripts({ ids: [MIRROR_SCRIPT_ID] }); } catch (e) {}
   try {
     var s = await getSettings();
     if (!mirrorEnabled(s)) return true;
-    var pool = await enabledPoolSites(s), matches = [];
+    var pool = await enabledPoolSites(s), matches: string[] = [];
     for (var site of pool) if (await hasOrigin(site.base)) matches.push(mirrorPermissionPattern(site.base));
     if (!matches.length) return true;
-    var spec = { id: MIRROR_SCRIPT_ID, matches: matches, js: ['src/common.js', 'src/mirror.js'], runAt: 'document_start' };
+    var spec: chrome.scripting.RegisteredContentScript = { id: MIRROR_SCRIPT_ID, matches: matches, js: ['src/common.js', 'src/mirror.js'], runAt: 'document_start' };
     try { await chrome.scripting.registerContentScripts([Object.assign({ persistAcrossSessions: true }, spec)]); }
     catch (e) { await chrome.scripting.registerContentScripts([spec]); }
     return true;
   } catch (e) { return false; }
 }
-async function poolStillUsable(s, origin) {
+async function poolStillUsable(s: Settings, origin: unknown): Promise<boolean> {
   var base = siteBase(origin);
   return !!base && mirrorEnabled(s) && poolAllows(s, base) && await candidateWebStillOk(base);
 }
-async function openMirror(input) {
+async function openMirror(input: unknown) {
   var repo = repoId(input), s = await getSettings();
   if (!repo || !mirrorEnabled(s)) throw new Error('请先输入仓库，并在顶部开启 GitHub 国内访问');
-  var pool = await enabledPoolSites(s), stats = (await probeStorage()).stats || {};
+  var pool = await enabledPoolSites(s), stats: Record<string, MirrorStatRecord> = (await probeStorage()).stats || {};
   if (!pool.length) throw new Error('备用池为空：请先点击「测速」，勾选可用线路并授权加入备用');
   if (!await isPublicRepo(repo)) throw new Error('GitHub 官方匿名接口未确认此仓库公开，未将地址发给镜像');
-  var pinnedOrigin = siteBase(s.ghSite), pinned = pinnedOrigin ? pool.find(function (x) { return x.base === pinnedOrigin; }) : null;
+  var pinnedOrigin = siteBase(s.ghSite), pinned: Site | null = pinnedOrigin ? (pool.find(function (x) { return x.base === pinnedOrigin; }) || null) : null;
   // Also honour a legacy explicit ghSite even if enabledMirrors was set to a narrower list.
   if (!pinned && pinnedOrigin && !poolOriginSet(s) && await poolStillUsable(s, pinnedOrigin)) pinned = poolSiteFor(pinnedOrigin, candidateKind(stats, pinnedOrigin, 'path'));
-  var chosen = null, chosenKind = pinned?.kind || 'path', failed = [];
+  var chosen: Site | null = null, chosenKind = pinned?.kind || 'path', failed: string[] = [];
   var repoPageUrl = GITHUB_ORIGIN + '/' + repo;
   if (pinned) {
     var pr = await probeCandidateWeb(Object.assign({}, pinned, { kind: pinned.kind }), repoPageUrl, function () { return siteStillAuthorized(pinned); });
-    if (pr.ok) { chosen = poolSiteFor(pinned.base, pr.kind); chosenKind = pr.kind; }
+    if (pr.ok) { chosen = poolSiteFor(pinned.base, pr.kind as SiteKind); chosenKind = pr.kind as SiteKind; }
     else failed.push(pinned.name + '（' + siteReason(pr) + '）');
   }
   if (!chosen) {
@@ -965,13 +977,13 @@ async function openMirror(input) {
     var results = await runPool(rest, 4, async function (site) {
       return { site: site, r: await probeCandidateWeb(site, repoPageUrl, function () { return siteStillAuthorized(site); }) };
     });
-    var okList = [];
+    var okList: Array<{ site: Site; r: SiteProbeRow }> = [];
     for (var x of results) {
       if (x?.r.ok) okList.push(x); else if (x) failed.push(x.site.name + '（' + siteReason(x.r) + '）');
     }
     // Automatic selection strictly picks the lowest-latency healthy mirror in the backup pool.
-    okList.sort(function (a, b) { return (a.r.ttfb || a.r.ms) - (b.r.ttfb || b.ms) || a.r.ms - b.r.ms; });
-    if (okList.length) { chosen = poolSiteFor(okList[0].site.base, okList[0].r.kind); chosenKind = okList[0].r.kind; }
+    okList.sort(function (a, b) { return (a.r.ttfb || a.r.ms) - (b.r.ttfb || b.r.ms) || a.r.ms - b.r.ms; });
+    if (okList.length) { chosen = poolSiteFor(okList[0].site.base, okList[0].r.kind as SiteKind); chosenKind = okList[0].r.kind as SiteKind; }
   }
   if (!chosen) throw new Error('镜像站均不可用：' + failed.join('、'));
   var finalSettings = await getSettings();
@@ -988,15 +1000,16 @@ async function openMirror(input) {
   await chrome.tabs.create({ url: siteUrl(chosen, GITHUB_ORIGIN + '/' + repo) });
   return { ok: true, site: { name: chosen.name, base: chosen.base, kind: chosenKind }, fallback: !!pinned && chosen.base !== pinned.base };
 }
-function mapMirrorUrl(site, githubUrl) {
+function mapMirrorUrl(site: Site, githubUrl: string): string {
   return siteUrl(site, githubUrl);
 }
-async function mirrorViewer(url, s) {
+async function mirrorViewer(url: string, s: Settings): Promise<{ original: string; site: Site }> {
   var origin = '';
   try { origin = new URL(url).origin; } catch (e) {}
   if (!origin || !await hasOrigin(origin)) throw new Error('当前页面不是已授权的 GitHub 镜像页');
   var pool = (await enabledPoolSites(s)).filter(function (site) { return site.base === origin; });
-  var candidates = pool.concat([poolSiteFor(origin, 'path'), poolSiteFor(origin, 'prefix')]), seen = new Set();
+  var extra = [poolSiteFor(origin, 'path'), poolSiteFor(origin, 'prefix')].filter(function (site): site is Site { return !!site; });
+  var candidates: Site[] = pool.concat(extra), seen = new Set<string>();
   for (var site of candidates) {
     var tag = site.base + '|' + site.kind;
     if (seen.has(tag)) continue;
@@ -1006,7 +1019,7 @@ async function mirrorViewer(url, s) {
   }
   throw new Error('当前页面不是可识别的 GitHub 镜像页');
 }
-async function requireMirrorPage(url, s) {
+async function requireMirrorPage(url: string, s: Settings): Promise<{ original: string; site: Site }> {
   var page = await mirrorViewer(url, s);
   var path = new URL(page.original).pathname;
   var decodedPath = decodedGithubPath(path);
@@ -1016,7 +1029,7 @@ async function requireMirrorPage(url, s) {
   if (!await isPublicRepo(repoId(page.original))) throw new Error('GitHub 官方匿名接口未确认此仓库公开');
   return page;
 }
-async function mirrorSwitch(pageUrl) {
+async function mirrorSwitch(pageUrl: string) {
   var s = await getSettings();
   if (!mirrorEnabled(s)) throw new Error('未开启网页镜像');
   var page = await requireMirrorPage(pageUrl, s), current = new URL(pageUrl).origin;
@@ -1030,10 +1043,10 @@ async function mirrorSwitch(pageUrl) {
     return { site: site, r: await probeCandidateWeb(site, switchUrl, function () { return siteStillAuthorized(site); }) };
   });
   var ok = results.filter(function (x) { return x.r.ok; }).sort(function (a, b) {
-    return (a.r.ttfb || a.r.ms) - (b.r.ttfb || b.ms) || a.r.ms - b.r.ms;
+    return (a.r.ttfb || a.r.ms) - (b.r.ttfb || b.r.ms) || a.r.ms - b.r.ms;
   });
   if (!ok.length) throw new Error('暂时没有其他可用镜像');
-  var next = poolSiteFor(ok[0].site.base, ok[0].r.kind);
+  var next = poolSiteFor(ok[0].site.base, ok[0].r.kind)!;
   var finalSettings = await getSettings();
   if (!mirrorEnabled(finalSettings) || !await poolStillUsable(finalSettings, next.base) || !await hasOrigin(next.base)) throw new Error('镜像设置或域名授权已更改，请重试');
   if (s.ghSiteCache !== next.base) await saveAndNotify({ ghSiteCache: next.base });
@@ -1043,10 +1056,10 @@ async function mirrorSwitch(pageUrl) {
   }
   return { ok: true, site: { name: next.name, base: next.base, kind: next.kind }, url: mapMirrorUrl(next, switchUrl) };
 }
-async function mirrorEnqueue(m, v) {
+async function mirrorEnqueue(m: Record<string, any>, v: Viewer) {
   var s = await getSettings();
   if (!mirrorEnabled(s)) throw new Error('未开启网页镜像');
-  var page = await mirrorViewer(v.url, s);
+  var page = await mirrorViewer(v.url!, s);
   var asset = cleanAssetUrl(m.url), repo = repoId(page.original);
   if (!asset) throw new Error('附件地址无效');
   if (!repo || !sameRepo(repo, assetRepo(asset))) throw new Error('只能下载当前仓库的公开附件');
@@ -1054,27 +1067,27 @@ async function mirrorEnqueue(m, v) {
   var pub = await verifiedPublicAsset(asset);
   if (!pub) throw new Error('GitHub 官方匿名接口未确认此附件公开');
   var finalSettings = await getSettings();
-  if (!mirrorEnabled(finalSettings) || !await mirrorViewer(v.url, finalSettings)) {
+  if (!mirrorEnabled(finalSettings) || !await mirrorViewer(v.url!, finalSettings)) {
     throw new Error('镜像设置或域名授权已更改，请重试');
   }
   return enqueue([{ url: asset, size: pub.size }], { role: 'ui' });
 }
-async function openSource(input, tabId) {
+async function openSource(input: unknown, tabId: unknown) {
   var url = cleanGithubUrl(input);
   if (!url) throw new Error('没有可返回的 GitHub 源站地址');
   if (Number.isInteger(tabId)) {
-    var tab = await chrome.tabs.get(tabId).catch(function () { return null; });
+    var tab = await chrome.tabs.get(tabId as number).catch(function () { return null; });
     if (tab?.url) {
       var s = await getSettings();
       if (githubFromMirror(tab.url, allSites(s))) {
-        try { await chrome.tabs.update(tabId, { url: url }); return { ok: true, reused: true }; }
+        try { await chrome.tabs.update(tabId as number, { url: url }); return { ok: true, reused: true }; }
         catch (e) {}
       }
     }
   }
   await chrome.tabs.create({ url: url }); return { ok: true, reused: false };
 }
-async function allowedRoutesForProbe(asset) {
+async function allowedRoutesForProbe(asset: ReleaseAsset): Promise<RouteChoice[]> {
   var s = await getSettings();
   var routes = allRoutes(s);
   var extra = await grantedMirrorOrigins();
@@ -1082,8 +1095,8 @@ async function allowedRoutesForProbe(asset) {
   var flags = await Promise.all(routes.map(function (r) { return hasOrigin(r.prefix); }));
   return [DIRECT].concat(routes.filter(function (_, i) { return flags[i]; }));
 }
-function defaultProbeAsset() {
-  return onceApi('default-probe-asset', async function () {
+function defaultProbeAsset(): Promise<ReleaseAsset | null> {
+  return onceApi('default-probe-asset', async function (): Promise<ReleaseAsset | null> {
     // Pick a recent official release whose assets carry GitHub sha256 digests; hardcoded tags go stale.
     for (var repo of ['cli/cli', 'notepad-plus-plus/notepad-plus-plus', 'BurntSushi/ripgrep']) {
       try {
@@ -1099,7 +1112,7 @@ function defaultProbeAsset() {
     return null;
   });
 }
-async function dispatch(m, v) {
+async function dispatch(m: any, v: Viewer): Promise<any> {
   if (v.role === 'off') return segmentResult(m);
   switch (m.type) {
     case 'ping': return { ok: true, version: APP_INFO.version };
@@ -1121,7 +1134,7 @@ async function dispatch(m, v) {
       return { tasks: rows.map(taskView), pending: pending(rows), histVer: logVersion, historyTotal: Object.values(log).filter(function (r) { return own(r.url, v); }).length };
     }
     case 'history': {
-      var hist = {};
+      var hist: Record<string, number> = {};
       for (var u of Array.isArray(m.urls) ? m.urls.slice(0, 1000) : []) {
         var url = cleanAssetUrl(u), h = log[keyOf(url)]; if (h && own(url, v)) hist[url] = h.ts;
       }
@@ -1133,7 +1146,7 @@ async function dispatch(m, v) {
     case 'routes': return uiRoutes();
     case 'refresh-pool': return loadRoutePool();
     case 'probe': {
-      var pub = null, targetUrl = cleanAssetUrl(m.url);
+      var pub: ReleaseAsset | null = null, targetUrl = cleanAssetUrl(m.url);
       if (targetUrl) pub = await verifiedPublicAsset(targetUrl);
       if (!pub?.size) {
         var fallbackAsset = await defaultProbeAsset();
@@ -1147,34 +1160,35 @@ async function dispatch(m, v) {
     case 'pool-set': return poolSet(m);
     case 'open-mirror': return openMirror(m.repo);
     case 'open-source': return openSource(m.url, m.tabId);
-    case 'mirror-switch': return mirrorSwitch(v.url);
+    case 'mirror-switch': return mirrorSwitch(v.url!);
     case 'mirror-enqueue': return mirrorEnqueue(m, v);
     default: return { error: '该操作不可用' };
   }
 }
-function bgDispatch(m, sender, respond) {
+function bgDispatch(m: any, sender: chrome.runtime.MessageSender, respond: (response?: any) => void): boolean {
   if (!m || typeof m.type !== 'string' || m.target === 'offscreen') return false;
   var v = viewerOf(sender);
   if (!v || (v.role === 'off' ? !SEG.has(m.type) : SEG.has(m.type)) ||
       (v.role === 'page' && !PAGE.has(m.type)) || (v.role === 'mirror' && !MIRROR.has(m.type))) {
     respond({ error: '此页面无权发起该操作' }); return false;
   }
-  ready.then(function () { return dispatch(m, v); }).then(respond, function (e) { respond({ error: e?.message || '操作未完成' }); });
+  ready.then(function () { return dispatch(m, v!); }).then(respond, function (e: any) { respond({ error: e?.message || '操作未完成' }); });
   return true;
 }
 chrome.runtime.onMessage.addListener(bgDispatch);
 chrome.permissions.onRemoved.addListener(function (change) {
-  if (!change.origins?.length) return;
+  var origins = change.origins || [];
+  if (!origins.length) return;
   mirrorRevision++;
   ready.then(async function () {
-    var removedSet = new Set(change.origins.map(function (o) { return siteBase(o.replace(/\/\*$/, '')); }).filter(Boolean));
+    var removedSet = new Set<string>(origins.map(function (o) { return siteBase(o.replace(/\/\*$/, '')); }).filter(Boolean));
     var current = await getSettings();
     if (current.enabledMirrors.some(function (o) { return removedSet.has(o); })) {
       await saveAndNotify({ enabledMirrors: current.enabledMirrors.filter(function (o) { return !removedSet.has(o); }) });
     }
     if (current.ghSite && removedSet.has(current.ghSite)) await saveAndNotify({ ghSite: '' });
     var activeOrigins = new Set(Array.from(segments.values()).flatMap(function (t) { return t.mirrorOrigins || []; }));
-    var revoked = new Set();
+    var revoked = new Set<string>();
     await Promise.all(Array.from(activeOrigins, async function (origin) { if (!await hasOrigin(origin)) revoked.add(origin); }));
     await stopMirrorSegments(function (origin) { return revoked.has(origin); });
     await syncMirrorScript();
@@ -1213,18 +1227,18 @@ chrome.contextMenus.onClicked.addListener(function (info, tab) {
     if (tab?.id != null) await chrome.tabs.sendMessage(tab.id, { type: 'open-panel' });
   }).catch(function () {});
 });
-async function restore() {
+async function restore(): Promise<any[]> {
   await trustedLocal;
-  var data = await chrome.storage.local.get(['settings', 'studioHistory', 'routePool']);
+  var data: any = await chrome.storage.local.get(['settings', 'studioHistory', 'routePool']);
   if (data.settings && Object.hasOwn(data.settings, 'token')) await saveSettings({});
   if (data.routePool) applyPool(data.routePool);
   if (data.studioHistory) log = data.studioHistory;
   var restoreSettings = await getSettings();
-  var [saved, status] = await Promise.all([chrome.storage.session.get('tasks'), hasOff().then(function (exists) {
+  var [saved, status]: [any, any] = await Promise.all([chrome.storage.session.get('tasks'), hasOff().then(function (exists) {
     return exists ? off({ type: 'seg-status' }) : null;
   }).catch(function () { return null; })]);
-  var done = status?.completed || [], segIds = new Set([...(status?.ids || []), ...done.map(function (d) { return d.id; })]);
-  tasks = (Array.isArray(saved.tasks) ? saved.tasks : []).filter(function (t) { return t.id && cleanAssetUrl(t.url); });
+  var done: any[] = status?.completed || [], segIds = new Set<string>([...(status?.ids || []), ...done.map(function (d: any) { return d.id; })]);
+  tasks = (Array.isArray(saved.tasks) ? saved.tasks : []).filter(function (t: Task) { return t.id && cleanAssetUrl(t.url); });
   for (var t of tasks) {
     if (!LIVE.has(t.status)) continue;
     if (t.segmented && segIds.has(t.id)) {
@@ -1259,7 +1273,7 @@ async function restore() {
   }
   return done;
 }
-var ready = restore().catch(function () { return []; });
+var ready: Promise<any[]> = restore().catch(function () { return []; });
 ready.then(function (done) {
   restoring = false;
   for (var d of done) segmentResult(d).catch(function () {});

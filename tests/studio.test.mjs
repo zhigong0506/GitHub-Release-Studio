@@ -693,10 +693,10 @@ test('path mirrors route login links and credential forms to official GitHub', a
   assert.match(source, /function sensitiveUrl\(abs\)/);
   assert.match(source, /sensitiveGithubPath\(abs\.pathname\)/);
   assert.match(source, /action\.origin !== GITHUB_ORIGIN/);
-  assert.match(source, /e\.preventDefault\(\); e\.stopImmediatePropagation\(\)/);
+  assert.match(source, /e\.preventDefault\(\);\s*e\.stopImmediatePropagation\(\)/);
   assert.match(source, /location\.replace\(currentSensitive\)/);
   assert.match(source, /event\.submitter\?\.hasAttribute\?\.\('formaction'\)/);
-  assert.match(source, /raw == null \|\| raw === ''\) return new URL\(document\.URL\)/);
+  assert.match(source, /raw == null \|\| raw === ''\)\s*return new URL\(document\.URL\)/);
   assert.match(source, /new URL\(raw, document\.baseURI\)/);
   assert.match(source, /eventMethod\(e\.submitter, form\)/);
   assert.match(source, /input\[type="password"\]/);
@@ -705,8 +705,8 @@ test('path mirrors route login links and credential forms to official GitHub', a
 
 test('mirror rewriting keeps attachments and other repositories on official GitHub', async () => {
   const source = read('src/mirror.js');
-  assert.match(source, /if \(ASSET_PATH\.test\(new URL\(gh\)\.pathname\)\) return gh;/);
-  assert.match(source, /!sameRepo\(currentRepo, repoId\(gh\)\)\) return gh;/);
+  assert.match(source, /if \(ASSET_PATH\.test\(new URL\(gh\)\.pathname\)\)\s*return gh;/);
+  assert.match(source, /!sameRepo\(currentRepo, repoId\(gh\)\)\)\s*return gh;/);
   assert.match(source, /e\.metaKey \|\| e\.ctrlKey \|\| e\.shiftKey \|\| e\.altKey/);
   assert.match(source, /a\.target && a\.target !== '_self'/);
   assert.match(source, /trusted\(e, function \(\) \{ void switchSite\(\); \}\)/);

@@ -1,33 +1,33 @@
 /* Release Studio toolbar: official scan, filters, unified mirror pool and queue (Apache-2.0 adaptation). */
 (function () {
   'use strict';
-  var $ = function (id) { return document.getElementById(id); }, ui = StudioUI;
-  var s = DEFAULT_SETTINGS, assets = [], releases = [], filter = 'all', onlyNew = false;
-  var selection = new Set(), history = {}, taskIndex = new Map(), assetRows = new Map();
+  var $ = function (id: string): any { return document.getElementById(id); }, ui = StudioUI;
+  var s: Settings = DEFAULT_SETTINGS, assets: ReleaseAsset[] = [], releases: Release[] = [], filter = 'all', onlyNew = false;
+  var selection = new Set<string>(), history: Record<string, number> = {}, taskIndex = new Map<string, TaskView>(), assetRows = new Map<string, AssetRowRef>();
   var scanning = false, queueing = false, probing = false, opening = false, sourcing = false, polling = false;
-  var generation = 0, historyVersion, historyCount = 0, initial = $('assets').firstElementChild;
-  var emptyMessage = '', routeResult = null, scanRepo = '';
-  var cands = [], siteProbing = false, ghBusy = false, picker = null, pickerOpen = false;
-  var activeTab = null, activeSource = '', activeRepo = '', activeFromMirror = false, copyTimer;
+  var generation = 0, historyVersion: number | undefined, historyCount = 0, initial = $('assets').firstElementChild;
+  var emptyMessage = '', routeResult: ProbeReply | null = null, scanRepo = '';
+  var cands: MirrorRow[] = [], siteProbing = false, ghBusy = false, picker: MirrorPanelInstance | null = null, pickerOpen = false;
+  var activeTab: { id?: number } | null = null, activeSource = '', activeRepo = '', activeFromMirror = false, copyTimer: number | undefined;
   var RESERVED_REPO = /^(?:orgs|settings|marketplace|topics|features|sponsors|login|notifications|search|collections)\//i;
-  function report(message, error) { ui.status($('status'), message, error); }
+  function report(message: string, error?: boolean): void { ui.status($('status'), message, error); }
   var paintQueue = ui.queue($('queueRows'), report, poll);
-  function mirrorEnabled() { return !!(s.ghBoost || s.useMirrors); }
+  function mirrorEnabled(): boolean { return !!(s.ghBoost || s.useMirrors); }
 
-  function sourceState() {
+  function sourceState(): { url: string; repo: string; fromMirror: boolean } | null {
     var repo = repoId($('repo').value);
     if (!repo) return null;
     if (activeSource && sameRepo(repo, activeRepo)) return { url: activeSource, repo: activeRepo, fromMirror: activeFromMirror };
     return { url: GITHUB_ORIGIN + '/' + repo, repo: repo, fromMirror: false };
   }
-  function paintSource() {
+  function paintSource(): void {
     var state = sourceState();
     $('btnSource').disabled = sourcing || !state;
     $('btnCopy').disabled = !state;
     $('btnSource').title = state ? (state.fromMirror ? '在当前标签页返回 GitHub 源站' : '打开 GitHub 源站') : '请先输入有效的 GitHub 仓库地址';
     $('btnCopy').title = state ? state.url : '请先输入有效的 GitHub 仓库地址';
   }
-  async function copyText(text) {
+  async function copyText(text: string): Promise<boolean> {
     try {
       if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
     } catch (e) {}
@@ -38,7 +38,7 @@
       var ok = document.execCommand('copy'); area.remove(); return ok;
     } catch (e) { return false; }
   }
-  function probeReason(r) {
+  function probeReason(r: ProbeRow): string {
     var err = r.err || '';
     if (err === 'timeout') return '连接超时';
     if (err === 'dead') return '无法连接';
@@ -49,7 +49,7 @@
     if (err.startsWith('http:')) return 'HTTP ' + err.slice(5);
     return '不可用';
   }
-  function probeRow(r) {
+  function probeRow(r: ProbeRow): HTMLDivElement {
     var row = document.createElement('div');
     row.className = 'probe-row ' + (r.ok ? 'ok' : 'fail');
     var name = document.createElement('strong');
@@ -57,7 +57,7 @@
     var main = document.createElement('span');
     main.textContent = r.ok ? fmtSpeed(r.bps) + (r.partial ? ' · 部分响应' : '') : probeReason(r);
     var meta = document.createElement('small');
-    var bits = [];
+    var bits: string[] = [];
     if (r.code) bits.push('HTTP ' + r.code);
     if (r.ms) bits.push('首字节 ' + r.ms + ' ms');
     if (r.elapsed) bits.push('总耗时 ' + r.elapsed + ' ms');
@@ -67,7 +67,7 @@
     row.append(name, main, meta);
     return row;
   }
-  function paintProbeList() {
+  function paintProbeList(): void {
     var list = routeResult?.list || [], box = $('probeReport');
     box.hidden = !list.length;
     if (!list.length) { $('probeList').replaceChildren(); return; }
@@ -75,26 +75,26 @@
     var good = list.filter(function (r) { return r.ok; }).length;
     box.querySelector('summary').textContent = '测速报告 · ' + good + '/' + list.length + ' 条可用';
   }
-  function opt(value, label) { var o = document.createElement('option'); o.value = value; o.textContent = label; return o; }
-  function poolCandidates() {
+  function opt(value: any, label: any): HTMLOptionElement { var o = document.createElement('option'); o.value = value; o.textContent = label; return o; }
+  function poolCandidates(): Array<MirrorRow & { delay: number }> {
     return cands.filter(function (c) { return c.enabled && c.authorized; }).map(function (c) {
       var ms = c.web?.ok ? (c.web.ttfb || c.web.ms) : 0;
       return Object.assign({}, c, { delay: ms });
     }).sort(function (a, b) { return (b.web?.ok ? 1 : 0) - (a.web?.ok ? 1 : 0) || (a.delay || 999999) - (b.delay || 999999); });
   }
-  function paintGh() {
+  function paintGh(): void {
     var pool = poolCandidates(), enabled = mirrorEnabled();
     var current = s.ghSite || '', selected = pool.find(function (x) { return x.base === current; });
     $('ghBoost').checked = enabled;
     $('ghBoost').disabled = ghBusy;
     $('ghSite').disabled = ghBusy || !pool.length;
     var best = pool.find(function (x) { return x.delay > 0; });
-    var state;
+    var state: string;
     if (!enabled) state = pool.length ? '未开启 · 直连（备用池 ' + pool.length + ' 条）' : '未开启 · 直连（点测速挑备用线路）';
     else if (selected) state = '已开启 · 优先 ' + new URL(selected.base).host + (selected.delay ? '（' + selected.delay + ' ms）' : '') + (pool.length > 1 ? '，失效自动回退' : '');
     else state = '已开启 · 自动选最低延迟' + (best ? '（当前最快 ' + best.delay + ' ms）' : '') + ' · 备用 ' + pool.length + ' 条';
     $('ghDesc').textContent = state;
-    var options = [opt('', enabled ? '自动选择（延迟最低）' : '自动选择（开启后生效）')];
+    var options: HTMLOptionElement[] = [opt('', enabled ? '自动选择（延迟最低）' : '自动选择（开启后生效）')];
     for (var site of pool) {
       options.push(opt(site.base, new URL(site.base).host + (site.delay ? ' · ' + site.delay + ' ms' : '') + (site.dl?.ok ? ' · ' + fmtSpeed(site.dl.bps) : '')));
     }
@@ -110,7 +110,7 @@
     $('mirror').hidden = !enabled || !pool.length;
     $('mirror').disabled = opening || ghBusy || !repoId($('repo').value);
   }
-  function paintRoute() {
+  function paintRoute(): void {
     var list = routeResult?.list || [];
     var okList = list.filter(function (r) { return r.ok; });
     var best = okList[0];
@@ -123,14 +123,14 @@
     paintGh();
     paintSource();
   }
-  function visible() {
+  function visible(): ReleaseAsset[] {
     return assets.filter(function (a) { return (!onlyNew || !history[a.url]) && (filter === 'all' || platformOf(a.name) === filter); });
   }
-  function pick(a, on) {
+  function pick(a: ReleaseAsset, on: boolean): void {
     if (on) selection.add(a.url); else selection.delete(a.url);
     paintSelection();
   }
-  function paintSelection() {
+  function paintSelection(): void {
     var list = visible(), valid = list.filter(function (a) { return !taskIndex.has(assetKey(a.url)); });
     var chosen = valid.filter(function (a) { return selection.has(a.url); });
     for (var [url, row] of assetRows) ui.paintAsset(row, selection.has(url), taskIndex.get(assetKey(url)), history[url]);
@@ -145,7 +145,7 @@
     $('btnProbe').disabled = probing || scanning;
     $('btnProbe').textContent = probing ? '测速中…' : '测速';
   }
-  function renderAssets(force) {
+  function renderAssets(force?: boolean): void {
     var list = visible();
     if (force || list.length !== assetRows.size || list.some(function (a) { return !assetRows.has(a.url); })) {
       assetRows.clear();
@@ -163,36 +163,36 @@
     }
     paintSelection();
   }
-  async function fetchHistory() {
+  async function fetchHistory(): Promise<void> {
     var seq = generation;
     if (!assets.length) return;
-    var result = await bgSend('history', { urls: assets.map(function (a) { return a.url; }) });
+    var result = await bgSend<HistoryReply>('history', { urls: assets.map(function (a) { return a.url; }) });
     if (seq !== generation || result.error || (historyVersion != null && result.ver < historyVersion)) return;
     history = result.hist || {};
     historyVersion = result.ver;
     renderAssets(false);
   }
-  async function poll() {
+  async function poll(): Promise<void> {
     if (polling) return;
     polling = true;
     try {
-      var r = await bgSend('state');
+      var r = await bgSend<StateReply>('state');
       if (!Array.isArray(r.tasks)) return;
       var counts = paintQueue(r.tasks);
       $('queueCount').textContent = String(counts.active);
       $('queueText').textContent = counts.active ? (counts.paused ? counts.paused + ' 个已暂停' : '运行中') : '空闲';
-      taskIndex = ui.taskIndex(r.tasks); historyCount = r.historyTotal;
+      taskIndex = ui.taskIndex(r.tasks); historyCount = r.historyTotal || 0;
       if (r.histVer !== historyVersion) { historyVersion = undefined; await fetchHistory(); }
       paintSelection();
     } finally { polling = false; }
   }
-  function useRelease(release) {
+  function useRelease(release: Release | null | undefined): void {
     generation++;
     assets = release?.assets || []; selection.clear(); history = {}; historyVersion = undefined;
     routeResult = null;
     renderAssets(true); paintRoute(); void fetchHistory();
   }
-  async function scan(force, preferredTag) {
+  async function scan(force?: boolean, preferredTag?: string): Promise<void> {
     if (scanning || queueing) return;
     var repo = repoId($('repo').value);
     if (!repo) { report('请输入 GitHub 仓库地址或 owner/repo', true); return; }
@@ -203,11 +203,11 @@
     $('releaseBar').hidden = true;
     report(''); emptyMessage = ''; useRelease(null);
     try {
-      var result = await bgSend('list-releases', { repo: repo, force: force });
+      var result = await bgSend<ListReleasesReply>('list-releases', { repo: repo, force: force });
       if (result.error) { emptyMessage = '未能读取 Release'; report(result.error, true); return; }
       releases = result.releases || [];
       if (old && !releases.some(function (r) { return r.tag === old; })) {
-        var extra = await bgSend('list-assets', { repo: repo, tag: old });
+        var extra = await bgSend<ListAssetsReply>('list-assets', { repo: repo, tag: old });
         if (extra.release?.tag === old) releases = [extra.release].concat(releases);
       }
       if (!releases.length) { emptyMessage = '该仓库没有已发布的 Release'; return; }
@@ -223,25 +223,25 @@
       renderAssets(!assets.length); paintRoute();
     }
   }
-  async function add() {
+  async function add(): Promise<void> {
     if (queueing) return;
     var items = visible().filter(function (a) { return selection.has(a.url) && !taskIndex.has(assetKey(a.url)); });
     if (items.length > 100) { report('一次最多加入 100 个附件，请分批选择', true); return; }
     if (!items.length) return;
     queueing = true; paintSelection();
-    var r = await bgSend('enqueue', { items: items.map(function (a) { return { url: a.url, size: a.size }; }) });
+    var r = await bgSend<EnqueueReply>('enqueue', { items: items.map(function (a) { return { url: a.url, size: a.size }; }) });
     queueing = false;
-    report(r.error || ui.enqueueMessage(r), r.error || (!r.added && r.full));
+    report(r.error || ui.enqueueMessage(r), !!(r.error || (!r.added && r.full)));
     if (!r.error && !r.full) for (var a of items) selection.delete(a.url);
     paintSelection(); void poll();
   }
-  async function probe() {
+  async function probe(): Promise<void> {
     if (probing) return;
     var list = visible().filter(function (a) { return a.size > 0; });
     var target = list.find(function (a) { return selection.has(a.url); }) || list.find(function (a) { return a.size >= 262144; }) || list[0];
     var seq = generation;
     probing = true; paintRoute(); paintSelection(); report('');
-    var r = await bgSend('probe', target ? { url: target.url } : {}, 60000);
+    var r = await bgSend<ProbeReply>('probe', target ? { url: target.url } : {}, 60000);
     probing = false;
     if (seq === generation) {
       routeResult = r.error ? null : r;
@@ -250,21 +250,21 @@
     }
     paintRoute(); paintSelection();
   }
-  function knownMirrorBases() {
-    var bases = cands.filter(function (x) { return x.authorized; }).map(function (x) { return { base: x.base, kind: x.web?.kind || x.kind || 'path' }; });
+  function knownMirrorBases(): Site[] {
+    var bases = cands.filter(function (x) { return x.authorized; }).map(function (x): Site { return { base: x.base, kind: (x.web?.kind || x.kind || 'path') as SiteKind } as Site; });
     return bases.concat(allSites(s));
   }
 
-  $('scan').addEventListener('submit', function (e) { e.preventDefault(); void scan(false); });
+  $('scan').addEventListener('submit', function (e: Event) { e.preventDefault(); void scan(false); });
   $('rescan').addEventListener('click', function () { void scan(true); });
   $('rel').addEventListener('change', function () { report(''); useRelease(releases.find(function (r) { return r.tag === $('rel').value; })); });
   $('repo').addEventListener('input', paintRoute);
-  $('btnOptions').addEventListener('click', async function () { var r = await bgSend('open-options'); if (r.error) report(r.error, true); });
-  $('onlyNew').addEventListener('click', function () {
+  $('btnOptions').addEventListener('click', async function () { var r = await bgSend<SimpleReply>('open-options'); if (r.error) report(r.error, true); });
+  $('onlyNew').addEventListener('click', function (this: HTMLElement) {
     onlyNew = !onlyNew; selection.clear(); this.setAttribute('aria-pressed', String(onlyNew)); renderAssets(false);
   });
-  for (var b of $('filters').querySelectorAll('[data-filter]')) b.addEventListener('click', function () {
-    filter = this.dataset.filter; selection.clear();
+  for (var b of $('filters').querySelectorAll('[data-filter]')) b.addEventListener('click', function (this: HTMLElement) {
+    filter = this.dataset.filter || 'all'; selection.clear();
     for (var chip of $('filters').querySelectorAll('[data-filter]')) chip.setAttribute('aria-pressed', String(chip === this));
     renderAssets(false);
   });
@@ -276,7 +276,7 @@
   });
   $('btnGo').addEventListener('click', add);
   $('btnProbe').addEventListener('click', probe);
-  async function openPicker() {
+  async function openPicker(): Promise<void> {
     if (pickerOpen) { pickerOpen = false; paintGh(); return; }
     pickerOpen = true;
     if (!picker) {
@@ -291,11 +291,11 @@
     var r = await picker.refresh(false);
     if (r && !(r.candidates || []).some(function (x) { return x.web || x.pre; })) await picker.probeAll();
   }
-  async function refreshWebStats() {
+  async function refreshWebStats(): Promise<void> {
     if (!mirrorEnabled() || !poolCandidates().length) return;
-    var r = await bgSend('probe-sites', { force: false });
+    var r = await bgSend<SiteProbeReport>('probe-sites', { force: false });
     if (r?.list) {
-      var byBase = new Map(r.list.map(function (x) { return [x.base, x]; }));
+      var byBase = new Map<string, SiteProbeRow>(r.list.map(function (x): [string, SiteProbeRow] { return [x.base, x]; }));
       cands = cands.map(function (c) {
         var hit = byBase.get(c.origin);
         return hit ? Object.assign({}, c, { web: Object.assign({}, c.web || {}, hit) }) : c;
@@ -304,12 +304,12 @@
     }
   }
 
-  $('ghBoost').addEventListener('change', async function () {
+  $('ghBoost').addEventListener('change', async function (this: HTMLInputElement) {
     if (ghBusy) return;
     var wanted = this.checked, before = s;
     s = Object.assign({}, s, { ghBoost: wanted, useMirrors: wanted });
     ghBusy = true; paintGh();
-    var r = await bgSend('pool-set', { enabled: wanted });
+    var r = await bgSend<MirrorPoolState>('pool-set', { enabled: wanted });
     ghBusy = false;
     if (r.error) { s = before; report(r.error, true); paintRoute(); return; }
     if (r.settings) s = r.settings;
@@ -319,12 +319,12 @@
     if (wanted && !poolCandidates().length && !pickerOpen) await openPicker();
     else if (wanted) void refreshWebStats();
   });
-  $('ghSite').addEventListener('change', async function () {
+  $('ghSite').addEventListener('change', async function (this: HTMLSelectElement) {
     if (ghBusy) return;
     var value = this.value, before = s;
     s = Object.assign({}, s, { ghSite: value });
     ghBusy = true; paintGh();
-    var r = await bgSend('save-settings', { patch: { ghSite: value } });
+    var r = await bgSend<SettingsReply>('save-settings', { patch: { ghSite: value } });
     ghBusy = false;
     if (r.error) { s = before; report(r.error, true); paintRoute(); return; }
     s = r.settings;
@@ -335,9 +335,9 @@
   $('btnClosePicker').addEventListener('click', function () { pickerOpen = false; paintGh(); void refreshWebStats(); });
   $('mirror').addEventListener('click', async function () {
     opening = true; paintRoute();
-    var r = await bgSend('open-mirror', { repo: $('repo').value });
+    var r = await bgSend<OpenMirrorReply>('open-mirror', { repo: $('repo').value });
     opening = false; paintRoute();
-    var message = r.error || (r.fallback ? '所选镜像不可用，已自动改用 ' + r.site.name : '已打开镜像 ' + (r.site?.name || '')) + '，请勿输入 GitHub 凭据';
+    var message = r.error || (r.fallback ? '所选镜像不可用，已自动改用 ' + (r.site?.name || '') : '已打开镜像 ' + (r.site?.name || '')) + '，请勿输入 GitHub 凭据';
     report(message, !!r.error);
   });
   $('btnSource').addEventListener('click', async function () {
@@ -345,7 +345,7 @@
     if (!state || sourcing) return;
     sourcing = true; paintSource();
     var target = state.fromMirror ? state.url : GITHUB_ORIGIN + '/' + state.repo;
-    var r = await bgSend('open-source', { url: target, tabId: state.fromMirror ? activeTab?.id : null });
+    var r = await bgSend<OpenSourceReply>('open-source', { url: target, tabId: state.fromMirror ? activeTab?.id : null });
     sourcing = false; paintSource();
     if (r.error) report(r.error, true); else report(r.reused ? '已返回 GitHub 源站' : '已打开 GitHub 源站');
   });
@@ -359,10 +359,14 @@
     clearTimeout(copyTimer);
     copyTimer = setTimeout(function () { $('btnCopy').textContent = '复制原GitHub地址'; }, 1600);
   });
-  async function init() {
+  async function init(): Promise<void> {
     void poll();
     setInterval(function () { if (!document.hidden) void poll(); }, 1050);
-    var [reply, tabs, routeInfo] = await Promise.all([bgSend('settings'), EXT.tabs.query({ active: true, currentWindow: true }).catch(function () { return []; }), bgSend('routes').catch(function () { return {}; })]);
+    var [reply, tabs, routeInfo] = await Promise.all([
+      bgSend<SettingsReply>('settings'),
+      EXT.tabs.query({ active: true, currentWindow: true }).catch(function (): chrome.tabs.Tab[] { return []; }),
+      bgSend<MirrorPoolReply>('routes').catch(function (): Partial<MirrorPoolReply> { return {}; })
+    ]);
     if (reply.error) { report(reply.error, true); return; }
     s = reply.settings;
     cands = Array.isArray(routeInfo?.candidates) ? routeInfo.candidates : [];

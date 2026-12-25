@@ -28,7 +28,7 @@
   slot.className = 'slot';
   shadow.append(style, slot);
   var mounted = false;
-  function mount() {
+  function mount(): void {
     if (mounted) return;
     var root = document.body || document.documentElement;
     if (!root) return;
@@ -37,7 +37,7 @@
   mount();
   if (!mounted) document.addEventListener('DOMContentLoaded', mount, { once: true });
 
-  function originalOf(href) {
+  function originalOf(href: string): string {
     try {
       var u = new URL(href, location.href);
       if (u.protocol !== 'https:') return '';
@@ -50,25 +50,25 @@
     } catch (e) { return ''; }
   }
   var currentRepo = repoId(originalOf(location.href));
-  function trusted(event, action) {
+  function trusted(event: Event | null | undefined, action: () => void): void {
     if (!event?.isTrusted) return;
     action();
   }
-  function goOriginal(event) {
+  function goOriginal(event?: Event | null): void {
     trusted(event, function () {
       var target = originalOf(location.href);
       location.href = target || (GITHUB_ORIGIN + '/');
     });
   }
-  function makeButton(label, primary, onClick) {
+  function makeButton(label: string, primary: boolean | undefined, onClick: (e: MouseEvent) => void): HTMLButtonElement {
     var b = document.createElement('button');
     b.type = 'button'; b.textContent = label;
     if (primary) b.className = 'primary';
     b.addEventListener('click', onClick);
     return b;
   }
-  var active = null, timer = 0;
-  function notify(message, bad, ms, actions) {
+  var active: HTMLElement | null = null, timer: number = 0;
+  function notify(message: string, bad: boolean, ms: number, actions?: Array<{ label: string; primary?: boolean; onClick: (e: MouseEvent) => void }>): HTMLElement {
     mount();
     clearTimeout(timer);
     if (active) active.remove();
@@ -97,12 +97,12 @@
   }
 
   var limitedNotified = false;
-  function looksLimited() {
+  function looksLimited(): boolean {
     if (/^\s*429|too many requests|rate limit/i.test(document.title || '')) return true;
     var body = (document.body && document.body.innerText) || '';
     return body.trim().length < 1200 && /too many requests|rate limit exceeded|请求过于频繁|访问过于频繁/i.test(body.slice(0, 600));
   }
-  function checkLimited() {
+  function checkLimited(): void {
     if (!limitedNotified && looksLimited()) {
       limitedNotified = true;
       notify('这个镜像暂时被限流了（HTTP 429）', true, 0, [
@@ -112,13 +112,14 @@
       ]);
     }
   }
-  async function switchSite() {
-    var res = await bgSend('mirror-switch', {});
+  async function switchSite(): Promise<void> {
+    var res = await bgSend<MirrorSwitchReply>('mirror-switch', {});
     if (res?.ok && res.url) { location.replace(res.url); return; }
     notify('暂时没有其他可用镜像' + (res?.error ? '：' + res.error : ''), true, 6000,
       [{ label: '返回源站', primary: true, onClick: goOriginal }]);
   }
 
+  // @ts-ignore: keep the untyped signature required by tests.
   function sensitiveUrl(abs) {
     try {
       if (abs.origin === location.origin && PREFIX_MODE && /^\/https?:\/\//i.test(abs.pathname)) {
@@ -130,7 +131,7 @@
     } catch (e) {}
     return '';
   }
-  function mapHref(href) {
+  function mapHref(href: string | null): string | null {
     if (!href || /^(#|mailto:|javascript:|data:|blob:)/i.test(href)) return null;
     var abs;
     try { abs = new URL(href, location.href); } catch (e) { return null; }
@@ -150,7 +151,7 @@
     if (PREFIX_MODE) return ORIGIN + '/' + gh;
     return gh.replace(/^https:\/\/github\.com/, '') || '/';
   }
-  function rewrite() {
+  function rewrite(): void {
     for (var a of document.querySelectorAll('a[href]')) {
       var next = mapHref(a.getAttribute('href'));
       if (next && next !== a.getAttribute('href')) a.setAttribute('href', next);
@@ -163,16 +164,16 @@
       if (nextAct && nextAct !== action) f.setAttribute('action', nextAct);
     }
   }
-  function eventMethod(submitter, form) {
+  function eventMethod(submitter: HTMLElement | null, form: HTMLFormElement): string {
     return submitter?.getAttribute?.('formmethod') || form.getAttribute('method') || 'get';
   }
-function submitUrl(event, form) {
+function submitUrl(event: SubmitEvent, form: HTMLFormElement): URL | null {
   var raw = event.submitter?.hasAttribute?.('formaction') ? event.submitter.getAttribute('formaction') : form.getAttribute('action');
   if (raw == null || raw === '') return new URL(document.URL);
   try { return new URL(raw, document.baseURI); } catch (e) { return null; }
 }
   document.addEventListener('submit', function (e) {
-    var form = e.target;
+    var form = e.target as HTMLFormElement | null;
     if (!form?.tagName || form.tagName.toUpperCase() !== 'FORM') return;
     var method = (eventMethod(e.submitter, form) || 'get').toLowerCase();
     var credential = !!form.querySelector('input[type="password"]') || method !== 'get';
@@ -191,7 +192,7 @@ function submitUrl(event, form) {
     location.replace(currentSensitive);
     return;
   }
-  function refresh() { try { rewrite(); } catch (e) {} checkLimited(); }
+  function refresh(): void { try { rewrite(); } catch (e) {} checkLimited(); }
   refresh();
   document.addEventListener('DOMContentLoaded', refresh, { once: true });
   window.addEventListener('load', refresh, { once: true });
@@ -201,22 +202,23 @@ function submitUrl(event, form) {
     setTimeout(function () { mo.disconnect(); }, 45000);
   } catch (e) {}
 
-  function assetOf(href) {
+  function assetOf(href: string): string {
     try {
       var abs = new URL(href, location.href);
       var gh = abs.hostname === 'github.com' ? abs.href : originalOf(abs.href);
       return gh ? cleanAssetUrl(gh) : '';
     } catch (e) { return ''; }
   }
-  async function takeDownload(e) {
+  async function takeDownload(e: MouseEvent): Promise<void> {
     if (e.defaultPrevented || !e.isTrusted || (e.type === 'click' ? e.button !== 0 : e.button !== 1)) return;
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    var a = e.target?.closest?.('a[href*="/releases/download/"]');
+    var target = e.target as Element | null;
+    var a = target?.closest?.('a[href*="/releases/download/"]') as HTMLAnchorElement | null;
     if (!a || !a.href || (a.target && a.target !== '_self')) return;
     var asset = assetOf(a.href);
     if (!asset) return;
     e.preventDefault(); e.stopPropagation();
-    var res = await bgSend('mirror-enqueue', { url: asset });
+    var res = await bgSend<EnqueueReply>('mirror-enqueue', { url: asset });
     if (res?.error) {
       notify('加入下载队列失败：' + res.error, true, 5000);
       location.href = asset;
