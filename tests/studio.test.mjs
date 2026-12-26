@@ -64,9 +64,11 @@ async function harness({ options = {}, approved = [], fetcher = publicApi, isola
   const requests = [], off = [], broadcasts = [], opened = [], updated = [], operations = [], suggestions = [], scripts = [];
   const tabRecords = new Map([[2, { id: 2, url: tagPage }]]);
   const determining = event();
+  const navError = event();
   const local = { settings: { notify: false, ...options } };
   const granted = new Set(approved);
   const records = new Map(initial.map(item => [item.id, item]));
+  const failedNavs = new Map();
   const alarms = { onAlarm: event(), created: [], cleared: [], async create(name, info) { this.created.push([name, structuredClone(info)]); }, async clear(name) { this.cleared.push(name); return true; } };
   let serial = 0;
   const chrome = {
@@ -91,6 +93,7 @@ async function harness({ options = {}, approved = [], fetcher = publicApi, isola
     },
     action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     contextMenus: { onClicked: event() },
+    webNavigation: { onErrorOccurred: navError, getFrame: async ({ tabId }) => ({ tabId, frameId: 0, url: failedNavs.get(tabId) || '' }) },
     downloads: { onChanged: event(), onDeterminingFilename: determining,
       download(details, cb) {
         operations.push(['download', structuredClone(details)]);
@@ -135,8 +138,7 @@ async function harness({ options = {}, approved = [], fetcher = publicApi, isola
       },
       sendMessage: async (...args) => { broadcasts.push(args); },
       create: async (arg) => { opened.push(arg); },
-    },
-  };
+    },  };
   const context = createContext({ chrome, URL, AbortController, crypto, performance, setTimeout, clearTimeout,
     TextDecoder, setInterval: () => 1, clearInterval: () => {},
     fetch: async (url, init) => { requests.push({ url, init }); return fetcher(url, init); } });
@@ -149,7 +151,7 @@ async function harness({ options = {}, approved = [], fetcher = publicApi, isola
     if (!handled) resolve(null);
   });
   async function state(sender = ui) { return call({ type: 'state' }, sender); }
-  return { evaluate, call, state, requests, off, broadcasts, opened, updated, tabRecords, operations, suggestions, local, granted, records, chrome, scripts, alarms };
+  return { evaluate, call, state, requests, off, broadcasts, opened, updated, tabRecords, operations, suggestions, local, granted, records, chrome, scripts, alarms, navError, failedNavs };
 }
 async function until(condition) {
   for (let i = 0; i < 120; i++) {
@@ -162,9 +164,9 @@ async function until(condition) {
 test('manifest scopes translation to GitHub top-level frames and loads local files only', () => {
   const manifest = JSON.parse(read('manifest.json'));
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, '1.0.0');
+  assert.equal(manifest.version, '1.1.0');
   assert.equal(manifest.background.service_worker, 'src/worker.js');
-  assert.deepEqual(manifest.permissions.sort(), ['alarms', 'contextMenus', 'downloads', 'notifications', 'offscreen', 'scripting', 'storage']);
+  assert.deepEqual(manifest.permissions.sort(), ['alarms', 'contextMenus', 'downloads', 'notifications', 'offscreen', 'scripting', 'storage', 'webNavigation']);
   assert(!manifest.externally_connectable && !manifest.declarative_net_request && !manifest.update_url);
   const paths = [...Object.values(manifest.icons), manifest.background.service_worker,
     manifest.action.default_popup, manifest.options_ui.page];
@@ -746,14 +748,33 @@ test('mirror probe rejects redirecting sites and opens a healthy fallback', asyn
     return json({}, 404);
   };
   const h = await harness({ options: { ghBoost: true, ghSite: kkgithub }, approved: [kkgithub + '/*', bgithub + '/*'], fetcher });
-  const res = await h.call({ type: 'open-mirror', repo: 'account/project' });
+  const res = await h.call({ type: 'open-mirror', repo: 'account/project', tabId: 2 });
   assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.reused, true);
   assert.equal(res.fallback, true);
   assert.equal(res.site.base, bgithub);
-  assert.equal(h.opened.at(-1).url, `${bgithub}/account/project`);
+  assert.equal(h.opened.length, 0, 'manual open must overwrite the current tab instead of creating one');
+  assert.equal(h.updated.at(-1)?.[0], 2);
+  assert.equal(h.updated.at(-1)?.[1].url, `${bgithub}/account/project`);
   assert.equal(h.local.settings.ghSiteCache, bgithub);
   const mirrorProbes = h.requests.filter(x => x.url.includes('/account/project'));
   assert(mirrorProbes.every(x => x.init.redirect === 'error'));
+});
+
+test('open-mirror opens a new tab when the active tab is not the same GitHub repository', async () => {
+  const kkgithub = 'https://kkgithub.com';
+  const fetcher = async (url) => {
+    if (url.startsWith(api)) return publicApi(url);
+    if (url.startsWith(kkgithub + '/')) return html(url);
+    return json({}, 404);
+  };
+  const h = await harness({ options: { ghBoost: true, poolCustomized: true, enabledMirrors: [kkgithub] }, approved: [kkgithub + '/*'], fetcher });
+  h.tabRecords.set(2, { id: 2, url: 'https://example.org/elsewhere' });
+  const res = await h.call({ type: 'open-mirror', repo: 'account/project', tabId: 2 });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.reused, false);
+  assert.equal(h.updated.length, 0);
+  assert.equal(h.opened.at(-1)?.url, `${kkgithub}/account/project`);
 });
 
 test('mirror probe reads later chunks so a delayed rate-limit page is rejected', async () => {
@@ -777,11 +798,13 @@ test('mirror probe reads later chunks so a delayed rate-limit page is rejected',
     return json({}, 404);
   };
   const h = await harness({ options: { ghBoost: true, ghSite: kkgithub }, approved: [kkgithub + '/*', bgithub + '/*'], fetcher });
-  const result = await h.call({ type: 'open-mirror', repo: 'account/project' });
+  const result = await h.call({ type: 'open-mirror', repo: 'account/project', tabId: 2 });
   assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.reused, true);
   assert.equal(result.fallback, true);
   assert.equal(result.site.base, bgithub);
-  assert.equal(h.opened.at(-1).url, `${bgithub}/account/project`);
+  assert.equal(h.opened.length, 0);
+  assert.equal(h.updated.at(-1)?.[1].url, `${bgithub}/account/project`);
 });
 
 test('site probes validate the default repository page without passing the array index as a path', async () => {
@@ -1030,10 +1053,12 @@ test('open-mirror picks strictly the lowest-latency healthy backup in the select
     approved: [slow + '/*', fast + '/*', extraGranted + '/*'],
     fetcher,
   });
-  const res = await h.call({ type: 'open-mirror', repo: 'account/project' });
+  const res = await h.call({ type: 'open-mirror', repo: 'account/project', tabId: 2 });
   assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.reused, true);
   assert.equal(res.site.base, fast, 'must choose fast over cached extraGranted and slow');
-  assert.equal(h.opened.at(-1).url, `${fast}/account/project`);
+  assert.equal(h.opened.length, 0);
+  assert.equal(h.updated.at(-1)?.[1].url, `${fast}/account/project`);
   assert(!h.requests.some(x => x.url.startsWith(extraGranted)), 'non-pool mirror must not be probed');
 });
 

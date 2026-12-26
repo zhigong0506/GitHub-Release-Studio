@@ -15,7 +15,7 @@ GitHub Release Studio 是一款 Chromium Manifest V3 扩展（Chrome 120+），�
 
 ## 安装
 
-1. 从 [Releases](https://github.com/zhigong0506/GitHub-Release-Studio/releases/latest) 下载 `GitHub-Release-Studio-1.0.0.zip` 并解压到固定目录；或本地执行 `npm ci && npm run package` 后使用 `dist/GitHub-Release-Studio-1.0.0/`。
+1. 从 [Releases](https://github.com/zhigong0506/GitHub-Release-Studio/releases/latest) 下载 `GitHub-Release-Studio-1.1.0.zip` 并解压到固定目录；或本地执行 `npm ci && npm run package` 后使用 `dist/GitHub-Release-Studio-1.1.0/`。
 2. 打开 `chrome://extensions/`，开启「开发者模式」，点击「加载已解压的扩展程序」，选择包含 `manifest.json` 的目录。
 3. 从工具栏打开扩展，输入 `owner/repo` 或 GitHub 仓库地址，扫描并选择版本与附件；也可在 Release 页面使用右下角悬浮面板。
 4. 卸载：在 `chrome://extensions/` 点击「移除」。已下载到磁盘的文件不会删除。
@@ -28,6 +28,7 @@ GitHub Release Studio 是一款 Chromium Manifest V3 扩展（Chrome 120+），�
 | `downloads` | 创建并管理浏览器下载，跟踪进度、暂停、继续与取消。 |
 | `contextMenus`、`notifications`、`alarms` | Release 页面入口、下载完成通知与测速缓存清理。 |
 | `scripting` | 仅为已授权且已开启的网页镜像域名注册提示、换站与下载接管脚本。 |
+| `webNavigation` | 监听 GitHub 顶层导航失败（如 `ERR_CONNECTION_CLOSED`），仅在已开启镜像且官方匿名 API 确认仓库公开时，将当前标签页自动覆盖为已授权镜像；不监听其他站点。 |
 | `offscreen` | 在隐藏文档中下载分片、拼接文件并核对 SHA-256。 |
 | GitHub 官方域名 | `github.com` 页面功能，`api.github.com` 元数据，GitHub 附件域名直连下载，`raw.githubusercontent.com` 刷新镜像候选。 |
 | 可选 HTTPS 域名 | 按完整 HTTPS Origin 授权。自定义线路可使用 HTTPS 公网 IPv4 与非默认端口（如 `https://1.1.1.1:8092/`），拒绝 HTTP、回环 / 私网 / 保留地址、路径、查询、片段与凭据。 |
@@ -40,6 +41,7 @@ GitHub Release Studio 是一款 Chromium Manifest V3 扩展（Chrome 120+），�
 - **先测速再授权**：测速覆盖全部候选线路。未授权线路通过匿名 `no-cors` 请求公开中性目标测首包延迟，界面标为「预检」；已授权线路测真实网页可用性与公开带摘要附件前 256 KiB 的下载带宽。
 - **勾选即备用池**：勾选未授权线路后点「授权并设为备用」，一次性申请权限、加入备用池并开启总开关，随后自动补测；只调整已授权线路时点「应用备用选择」。未勾入备用池的线路不会被自动选站使用。
 - **自动选站**：网页「自动选择（延迟最低）」只在已启用的备用线路中实时探活，选择延迟最低且探活通过的镜像；下拉框可指定线路优先，失效时回退池内最快可用线路。打开镜像前会探活目标仓库页面，没有可用镜像时直接报错。
+- **自动回退与当前页覆盖**：GitHub 顶层导航因连接失败（如 `ERR_CONNECTION_CLOSED`）中断时，若已开启镜像且官方匿名 API 确认仓库公开，自动在同一标签页覆盖为延迟最低的已授权镜像；子框架、登录 / 账号 / 敏感路径、附件下载链接与非 GitHub 地址不处理。手动「打开镜像」在当前标签页就是同一 GitHub 仓库时直接覆盖，否则新建标签页；官方匿名接口不可达或限流时不会把仓库地址发给镜像。
 - **镜像下载边界**：只处理官方匿名 API 确认公开、带官方 SHA-256、且不超过 128 MiB 与分片上限的附件。镜像请求不携带 Token、Cookie 或 Referer；镜像运营方仍能看到公开附件地址与连接信息。
 - **网页镜像**：已授权且开启后，镜像页显示提示条，支持返回源站、限流换镜像、链接改写与真实点击 Release 附件入队。登录、密码与非 GET 表单只允许提交到官方站点；账号与敏感路径（含编码）不会镜像化，其他仓库链接留在官方站点；换站只保留 GitHub 路径，不转发查询与片段。
 - **缓存与权限**：测速缓存按类型自动过期并由后台闹钟清理（网页 10 分钟 / 预检 5 分钟 / 带宽 5 分钟，失败更短）。设置页「高级」可多选授权或撤销；撤销权限会中止该镜像在途分片、移出备用池并回退官方直连。

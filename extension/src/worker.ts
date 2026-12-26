@@ -17,6 +17,17 @@ var PROBE_BYTES = 262144, PROBE_TIMEOUT = 6000;
 var PROBE_TTL_OK = 5 * 60 * 1000, PROBE_TTL_FAIL = 90 * 1000;
 var SITE_PROBE_TTL = 10 * 60 * 1000, MIRROR_SCRIPT_ID = 'grs-mirror', PROBE_ALARM = 'grs-probe-expiry';
 var SITE_PROBE_FAIL_TTL = 2 * 60 * 1000, PRE_PROBE_TTL = 5 * 60 * 1000;
+var AUTO_FALLBACK_TTL = 15000, autoFallbackAt = new Map<number, number>();
+var FAILED_NAV_TTL = 60000, failedNavs = new Map<number, { url: string; ts: number }>();
+async function failedNavUrl(tabId: number): Promise<string> {
+  var tab = await chrome.tabs.get(tabId).catch(function () { return null; });
+  var current = tab?.url || '';
+  if (current && !current.startsWith('chrome-error://')) return current;
+  var frame = await chrome.webNavigation?.getFrame?.({ tabId: tabId, frameId: 0 }).catch(function () { return null; });
+  if (frame?.url && !frame.url.startsWith('chrome-error://')) return frame.url;
+  var cached = failedNavs.get(tabId);
+  return cached && Date.now() - cached.ts < FAILED_NAV_TTL ? cached.url : '';
+}
 function webStatFresh(entry: MirrorWebStat | null | undefined): boolean {
   var ts = entry?.ts;
   return !!entry && typeof ts === 'number' && Number.isFinite(ts) && ts + (entry.ok ? SITE_PROBE_TTL : SITE_PROBE_FAIL_TTL) > Date.now();
@@ -956,9 +967,9 @@ async function poolStillUsable(s: Settings, origin: unknown): Promise<boolean> {
   var base = siteBase(origin);
   return !!base && mirrorEnabled(s) && poolAllows(s, base) && await candidateWebStillOk(base);
 }
-async function openMirror(input: unknown) {
-  var repo = repoId(input), s = await getSettings();
-  if (!repo || !mirrorEnabled(s)) throw new Error('请先输入仓库，并在顶部开启 GitHub 国内访问');
+async function chooseMirrorFor(repo: string, targetUrl: string, guard: () => boolean | Promise<boolean>) {
+  var s = await getSettings();
+  if (!mirrorEnabled(s)) throw new Error('请先开启 GitHub 国内访问');
   var pool = await enabledPoolSites(s), stats: Record<string, MirrorStatRecord> = (await probeStorage()).stats || {};
   if (!pool.length) throw new Error('备用池为空：请先点击「测速」，勾选可用线路并授权加入备用');
   if (!await isPublicRepo(repo)) throw new Error('GitHub 官方匿名接口未确认此仓库公开，未将地址发给镜像');
@@ -966,16 +977,15 @@ async function openMirror(input: unknown) {
   // Also honour a legacy explicit ghSite even if enabledMirrors was set to a narrower list.
   if (!pinned && pinnedOrigin && !poolOriginSet(s) && await poolStillUsable(s, pinnedOrigin)) pinned = poolSiteFor(pinnedOrigin, candidateKind(stats, pinnedOrigin, 'path'));
   var chosen: Site | null = null, chosenKind = pinned?.kind || 'path', failed: string[] = [];
-  var repoPageUrl = GITHUB_ORIGIN + '/' + repo;
   if (pinned) {
-    var pr = await probeCandidateWeb(Object.assign({}, pinned, { kind: pinned.kind }), repoPageUrl, function () { return siteStillAuthorized(pinned); });
+    var pr = await probeCandidateWeb(Object.assign({}, pinned, { kind: pinned.kind }), targetUrl, function () { return siteStillAuthorized(pinned); });
     if (pr.ok) { chosen = poolSiteFor(pinned.base, pr.kind as SiteKind); chosenKind = pr.kind as SiteKind; }
     else failed.push(pinned.name + '（' + siteReason(pr) + '）');
   }
-  if (!chosen) {
+  if (!chosen && await guard()) {
     var rest = pool.filter(function (x) { return !pinned || x.base !== pinned.base; });
     var results = await runPool(rest, 4, async function (site) {
-      return { site: site, r: await probeCandidateWeb(site, repoPageUrl, function () { return siteStillAuthorized(site); }) };
+      return { site: site, r: await probeCandidateWeb(site, targetUrl, function () { return siteStillAuthorized(site); }) };
     });
     var okList: Array<{ site: Site; r: SiteProbeRow }> = [];
     for (var x of results) {
@@ -987,19 +997,80 @@ async function openMirror(input: unknown) {
   }
   if (!chosen) throw new Error('镜像站均不可用：' + failed.join('、'));
   var finalSettings = await getSettings();
-  if (!await poolStillUsable(finalSettings, chosen.base) || !await hasOrigin(chosen.base)) {
+  if (!await guard() || !mirrorEnabled(finalSettings) || finalSettings.ghSite !== s.ghSite || !await poolStillUsable(finalSettings, chosen.base) || !await hasOrigin(chosen.base)) {
     throw new Error('镜像设置或域名授权已更改，请重试');
   }
-  var expectedSite = finalSettings.ghSite || '';
-  if (finalSettings.ghSiteCache !== chosen.base) await saveAndNotify({ ghSiteCache: chosen.base });
   await syncMirrorScript();
   var navSettings = await getSettings();
-  if (!mirrorEnabled(navSettings) || navSettings.ghSite !== expectedSite || !await poolStillUsable(navSettings, chosen.base) || !await hasOrigin(chosen.base)) {
+  if (!await guard() || !mirrorEnabled(navSettings) || navSettings.ghSite !== s.ghSite || !await poolStillUsable(navSettings, chosen.base) || !await hasOrigin(chosen.base)) {
     throw new Error('镜像设置或域名授权已更改，请重试');
   }
-  await chrome.tabs.create({ url: siteUrl(chosen, GITHUB_ORIGIN + '/' + repo) });
-  return { ok: true, site: { name: chosen.name, base: chosen.base, kind: chosenKind }, fallback: !!pinned && chosen.base !== pinned.base };
+  if (navSettings.ghSiteCache !== chosen.base) await saveAndNotify({ ghSiteCache: chosen.base });
+  return { chosen: chosen, kind: chosenKind, fallback: !!pinned && chosen.base !== pinned.base };
 }
+async function openMirror(input: unknown, tabId?: unknown) {
+  var repo = repoId(input), s = await getSettings();
+  if (!repo || !mirrorEnabled(s)) throw new Error('请先输入仓库，并在顶部开启 GitHub 国内访问');
+  var targetUrl = GITHUB_ORIGIN + '/' + repo;
+  var guard = async function () { return true; };
+  var reuseTab = false;
+  if (Number.isSafeInteger(tabId)) {
+    var currentUrl = await failedNavUrl(tabId as number);
+    var originUrl = cleanGithubUrl(currentUrl);
+    if (originUrl && sameRepo(repoId(originUrl), repo)) {
+      reuseTab = true;
+      guard = async function () {
+        var url = await failedNavUrl(tabId as number);
+        return url === currentUrl || (!!cleanGithubUrl(url) && sameRepo(repoId(url), repo));
+      };
+    }
+  }
+  var picked = await chooseMirrorFor(repo, targetUrl, guard);
+  var mirrorUrl = siteUrl(picked.chosen, targetUrl);
+  var reused = false;
+  if (reuseTab && await guard() && !autoFallbackAt.has(tabId as number)) {
+    try { await chrome.tabs.update(tabId as number, { url: mirrorUrl }); reused = true; } catch (e) {}
+  }
+  if (!reused) await chrome.tabs.create({ url: mirrorUrl });
+  return { ok: true, site: { name: picked.chosen.name, base: picked.chosen.base, kind: picked.kind }, fallback: picked.fallback, reused: reused };
+}
+async function autoMirrorFallback(details: chrome.webNavigation.WebNavigationFramedErrorCallbackDetails): Promise<void> {
+  if (details.frameId !== 0 || details.tabId < 0) return;
+  var netError = String(details.error || '');
+  if (!netError || netError === 'net::ERR_ABORTED') return;
+  var url = details.url || '';
+  if (!url.startsWith(GITHUB_ORIGIN + '/')) return;
+  var cleanUrl = cleanGithubUrl(url);
+  if (!cleanUrl || ASSET_PATH.test(cleanUrl) || sensitiveGithubPath(new URL(cleanUrl).pathname)) return;
+  var repo = repoId(cleanUrl);
+  if (!repo) return;
+  failedNavs.set(details.tabId, { url: cleanUrl, ts: Date.now() });
+  var s = await getSettings();
+  if (!mirrorEnabled(s)) return;
+  var now = Date.now(), last = autoFallbackAt.get(details.tabId) || 0;
+  if (now - last < AUTO_FALLBACK_TTL) return;
+  autoFallbackAt.set(details.tabId, now);
+  try {
+    var guard = async function (): Promise<boolean> {
+      var current = await failedNavUrl(details.tabId);
+      return current === cleanUrl || (!!cleanGithubUrl(current) && sameRepo(repoId(current), repo));
+    };
+    if (!await guard()) return;
+    var picked = await chooseMirrorFor(repo, cleanUrl, guard);
+    if (!await guard()) return;
+    var finalSettings = await getSettings();
+    if (!mirrorEnabled(finalSettings) || !await poolStillUsable(finalSettings, picked.chosen.base) || !await guard()) {
+      autoFallbackAt.delete(details.tabId); return;
+    }
+    await chrome.tabs.update(details.tabId, { url: siteUrl(picked.chosen, cleanUrl) });
+  } catch (e: any) {
+    if (autoFallbackAt.get(details.tabId) === now) autoFallbackAt.delete(details.tabId);
+  }
+}
+chrome.webNavigation?.onErrorOccurred?.addListener(function (details) {
+  failedNavs.set(details.tabId, { url: details.url || '', ts: Date.now() });
+  ready.then(function () { return autoMirrorFallback(details); }).catch(function () {});
+});
 function mapMirrorUrl(site: Site, githubUrl: string): string {
   return siteUrl(site, githubUrl);
 }
@@ -1158,7 +1229,7 @@ async function dispatch(m: any, v: Viewer): Promise<any> {
     case 'probe-sites': return probeSites(!!m.force);
     case 'probe-pool': return probePool(m);
     case 'pool-set': return poolSet(m);
-    case 'open-mirror': return openMirror(m.repo);
+    case 'open-mirror': return openMirror(m.repo, m.tabId);
     case 'open-source': return openSource(m.url, m.tabId);
     case 'mirror-switch': return mirrorSwitch(v.url!);
     case 'mirror-enqueue': return mirrorEnqueue(m, v);

@@ -7,6 +7,7 @@ var apiInFlight = new Map<string, Promise<any>>();
 var tokenRevision = 0;
 var publicRetryAt = 0;
 var PUBLIC_TTL = 3 * 60 * 1000;
+var PUBLIC_FAIL_TTL = 6000;
 
 async function storedToken(): Promise<string> {
   if (!await trustedLocal) return '';
@@ -107,15 +108,23 @@ async function isPublicRepo(repo: string): Promise<boolean> {
   var hit = cacheGet(publicRepos, key);
   if (hit) return hit.value;
   return onceApi('public-repo:' + key, async function () {
-    try {
-      var data = await getApiJson(API_BASE, '/repos/' + repo, '', 4000);
-      var ok = !!data && data.private === false && data.visibility === 'public' && sameRepo(data.full_name, repo);
-      cacheSet(publicRepos, key, ok, ok ? PUBLIC_TTL : 45000);
-      return ok;
-    } catch (e) {
-      cacheSet(publicRepos, key, false, 45000);
-      return false;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      try {
+        var data = await getApiJson(API_BASE, '/repos/' + repo, '', 4000);
+        var ok = !!data && data.private === false && data.visibility === 'public' && sameRepo(data.full_name, repo);
+        cacheSet(publicRepos, key, ok, ok ? PUBLIC_TTL : PUBLIC_FAIL_TTL);
+        return ok;
+      } catch (e: any) {
+        var retryable = !e?.status || e.status === 403 || e.status === 429 || e.status >= 500;
+        if (attempt < 2 && retryable) {
+          await new Promise(function (r) { setTimeout(r, 300 * (attempt + 1)); });
+          continue;
+        }
+        break;
+      }
     }
+    cacheSet(publicRepos, key, false, PUBLIC_FAIL_TTL);
+    return false;
   });
 }
 

@@ -1,4 +1,4 @@
-GitHub Release Studio 1.0.0
+GitHub Release Studio 1.1.0
 Third-party notices and modification statements
 
 release-downloader v1.6.2 (69bb1a1)

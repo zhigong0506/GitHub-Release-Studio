@@ -1,6 +1,6 @@
 /* Browser smoke test with simulated Chrome extension APIs. Does not install the extension. */
 const { readFile } = await import('node:fs/promises');
-const base = new URL('../dist/GitHub-Release-Studio-1.0.0/', import.meta.url);
+const base = new URL('../dist/GitHub-Release-Studio-1.1.0/', import.meta.url);
 const task = await useTaskSpace('github-release-studio-qa');
 const popup = await task.newPage();
 const options = await task.newPage();

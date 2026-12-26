@@ -1,6 +1,6 @@
 /* Adapted from release-downloader (Apache-2.0): Release Studio URL, settings and browser helpers. */
 var EXT = chrome;
-var APP_INFO = { name: 'GitHub Release Studio', version: '1.0.0' };
+var APP_INFO = { name: 'GitHub Release Studio', version: '1.1.0' };
 var GITHUB_ORIGIN = 'https://github.com';
 var API_BASE = 'https://api.github.com';
 var PREF_DIRECT = '@direct';

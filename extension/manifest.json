@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "GitHub Release Studio",
   "short_name": "Release Studio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "在 GitHub 上使用简体中文界面，扫描、筛选并批量下载 Release 附件。",
   "minimum_chrome_version": "120",
   "icons": {
@@ -18,7 +18,7 @@
   },
   "background": { "service_worker": "src/worker.js" },
   "options_ui": { "page": "src/options.html", "open_in_tab": true },
-  "permissions": ["storage", "downloads", "contextMenus", "notifications", "offscreen", "scripting", "alarms"],
+  "permissions": ["storage", "downloads", "contextMenus", "notifications", "offscreen", "scripting", "alarms", "webNavigation"],
   "host_permissions": [
     "https://github.com/*",
     "https://api.github.com/*",

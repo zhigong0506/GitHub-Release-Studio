@@ -335,9 +335,10 @@
   $('btnClosePicker').addEventListener('click', function () { pickerOpen = false; paintGh(); void refreshWebStats(); });
   $('mirror').addEventListener('click', async function () {
     opening = true; paintRoute();
-    var r = await bgSend<OpenMirrorReply>('open-mirror', { repo: $('repo').value });
+    var r = await bgSend<OpenMirrorReply>('open-mirror', { repo: $('repo').value, tabId: activeTab?.id });
     opening = false; paintRoute();
-    var message = r.error || (r.fallback ? '所选镜像不可用，已自动改用 ' + (r.site?.name || '') : '已打开镜像 ' + (r.site?.name || '')) + '，请勿输入 GitHub 凭据';
+    var message = r.error || (r.reused ? '已在当前标签页打开镜像 ' : '已打开镜像 ') +
+      (r.fallback ? '（所选镜像不可用，已自动改用 ' + (r.site?.name || '') + '）' : (r.site?.name || '')) + '，请勿输入 GitHub 凭据';
     report(message, !!r.error);
   });
   $('btnSource').addEventListener('click', async function () {

@@ -320,6 +320,7 @@ interface OpenMirrorReply {
   ok?: boolean;
   site?: Site;
   fallback?: boolean;
+  reused?: boolean;
   error?: string;
 }
 
